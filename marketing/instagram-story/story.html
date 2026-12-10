@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="et">
+<head>
+<meta charset="utf-8">
+<title>Car Battery Monitor · Instagrami lugu</title>
+<!-- Six 1080×1920 story frames. Open story.html?f=1 … ?f=6 to see one frame; render with headless Edge at 1080×1920. -->
+<style>
+:root {
+  --paper: #0f1114; --paper-2: #171a1f; --paper-3: #0b0c0f;
+  --ink: #eef0f3; --ink-2: #c9cdd3; --muted: #9aa1ab; --rule: #2a2f36; --rule-2: #3a4048;
+  --amber: #f2b84b; --amber-ink: #241a06; --cool: #79b8f2; --cool-band: rgba(121, 184, 242, 0.28);
+  --ok: #5fcf8a; --bad: #f07a6a;
+  --sans: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --mono: "Cascadia Mono", ui-monospace, Consolas, monospace;
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { width: 1080px; height: 1920px; overflow: hidden; background: var(--paper); }
+body { font-family: var(--sans); color: var(--ink); -webkit-font-smoothing: antialiased; }
+.frame { position: relative; display: none; width: 1080px; height: 1920px; padding: 280px 96px 300px; flex-direction: column; gap: 48px; }
+.frame.on { display: flex; }
+/* Instagram covers ~250 px at the top and bottom; all content stays between. */
+.brand { position: absolute; top: 200px; left: 96px; display: flex; align-items: center; gap: 16px; font-size: 30px; color: var(--muted); }
+.brand::before { content: ""; width: 16px; height: 16px; border-radius: 50%; background: var(--ok); }
+.step { position: absolute; top: 200px; right: 96px; font-family: var(--mono); font-size: 28px; color: var(--muted); }
+h1 { font-size: 104px; font-weight: 600; line-height: 1.02; letter-spacing: -0.03em; }
+h2 { font-size: 88px; font-weight: 600; line-height: 1.04; letter-spacing: -0.03em; }
+.lede { font-size: 44px; line-height: 1.35; color: var(--ink-2); max-width: 860px; }
+.figure { font-family: var(--sans); font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -0.035em; line-height: 1; color: var(--amber); }
+.figure small { font-size: 0.4em; font-weight: 400; color: var(--muted); letter-spacing: 0; margin-left: 0.12em; }
+.visual { margin-block: auto; }
+.frame.centered { justify-content: center; }
+.caption { font-size: 32px; color: var(--muted); }
+.sample { position: absolute; right: 28px; top: 24px; font-size: 22px; color: var(--muted); }
+.panel { position: relative; border: 2px solid var(--rule); border-radius: 36px; background: var(--paper-2); padding: 56px; }
+.spacer { flex: 1; }
+svg { display: block; }
+
+/* 1 hook */
+.hook .figure { font-size: 300px; color: var(--bad); margin-top: 40px; }
+.hook .lede { font-size: 54px; color: var(--ink); }
+
+/* 2 phone */
+.phone { align-self: center; width: 800px; border: 3px solid var(--rule-2); border-radius: 64px; background: var(--paper-3); padding: 28px; }
+.phone__screen { position: relative; border-radius: 44px; background: var(--paper); padding: 56px 48px; display: grid; gap: 20px; }
+.phone__bar { display: flex; justify-content: space-between; align-items: center; font-size: 26px; color: var(--muted); }
+.phone__bar b { font-weight: 600; color: var(--ink); font-size: 30px; }
+.dot { display: inline-flex; align-items: center; gap: 10px; }
+.dot::before { content: ""; width: 12px; height: 12px; border-radius: 50%; background: var(--ok); }
+.phone .label { font-size: 26px; color: var(--muted); margin-top: 24px; }
+.phone .figure { font-size: 180px; color: var(--ink); }
+.phone .state { font-size: 32px; color: var(--ink-2); }
+
+/* lists */
+.facts { display: grid; gap: 28px; }
+.facts { gap: 36px; padding: 0; }
+.facts li { list-style: none; display: grid; grid-template-columns: 20px 1fr; gap: 28px; align-items: baseline; font-size: 48px; line-height: 1.3; color: var(--ink-2); }
+.facts li::before { content: ""; width: 16px; height: 16px; border-radius: 50%; background: var(--amber); transform: translateY(-6px); }
+.chip { display: inline-flex; align-items: center; gap: 16px; padding: 18px 28px; border-radius: 18px; background: rgba(95, 207, 138, 0.12); color: var(--ok); font-size: 34px; font-weight: 600; align-self: flex-start; }
+.chip::before { content: ""; width: 14px; height: 14px; border-radius: 50%; background: var(--ok); }
+.cta { font-size: 64px; font-weight: 600; line-height: 1.15; letter-spacing: -0.02em; }
+.cta em { font-style: normal; color: var(--amber); }
+</style>
+</head>
+<body>
+
+<!-- 1 · hook -->
+<section class="frame hook" data-f="1">
+<p class="brand">Car Battery Monitor</p>
+<p class="step">1/6</p>
+<h1>Külm hommik.<br>Auto ei käivitu.</h1>
+<p class="figure">11,6<small>V</small></p>
+<div class="spacer"></div>
+<p class="lede">Tühi aku ei tule kunagi hoiatusega. See monitor annab hoiatuse ise – enne, kui keerad võtit.</p>
+</section>
+
+<!-- 2 · what it is -->
+<section class="frame" data-f="2">
+<p class="brand">Car Battery Monitor</p>
+<p class="step">2/6</p>
+<h2>Väike valvur aku kõrval</h2>
+<p class="lede">Mõõdab pinget iga 10 minuti järel. Kõik on näha su telefonis, oma Wi-Fi kaudu – ilma rakenduse ja internetita.</p>
+<div class="phone visual"><div class="phone__screen">
+<span class="sample">näidisandmed</span>
+<div class="phone__bar"><b>Car battery monitor</b><span class="dot">Ühendatud</span></div>
+<p class="label">Viimati mõõdetud pinge</p>
+<p class="figure">12,57<small>V</small></p>
+<p class="state">Umbes 84% laetud, puhkepinge järgi</p>
+<svg viewBox="0 0 600 260" width="100%" aria-hidden="true">
+<line x1="0" y1="62" x2="600" y2="62" stroke="#3a4048" stroke-width="2" stroke-dasharray="6 8"/>
+<text x="600" y="50" fill="#9aa1ab" font-family="Cascadia Mono, Consolas, monospace" font-size="22" text-anchor="end">12,6 V täis</text>
+<polyline points="0,74 60,78 120,80 180,76 240,74 300,82 360,94 420,98 480,92 540,90 600,100" fill="none" stroke="#79b8f2" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="0" y1="200" x2="600" y2="200" stroke="#2a2f36" stroke-width="2"/>
+<text x="0" y="244" fill="#9aa1ab" font-family="Cascadia Mono, Consolas, monospace" font-size="22">−7 p</text><text x="600" y="244" fill="#9aa1ab" font-family="Cascadia Mono, Consolas, monospace" font-size="22" text-anchor="end">täna</text>
+</svg>
+</div></div>
+</section>
+
+<!-- 3 · engine starts -->
+<section class="frame" data-f="3">
+<p class="brand">Car Battery Monitor</p>
+<p class="step">3/6</p>
+<h2>Iga käivitus on kirjas</h2>
+<p class="lede">Madalaim pinge vändamise ajal näitab aku tervist. Kui see langeb alla 9,6 V, on aku nõrk.</p>
+<div class="panel visual">
+<span class="sample">näidisandmed</span>
+<p class="caption">Viimane käivitus</p>
+<p class="figure" style="font-size:150px;margin:16px 0 40px">10,17<small>V</small></p>
+<svg viewBox="0 0 760 520" width="100%" aria-hidden="true">
+<g font-family="Cascadia Mono, Consolas, monospace" font-size="22" fill="#9aa1ab">
+<line x1="0" y1="160" x2="760" y2="160" stroke="#3a4048" stroke-width="2" stroke-dasharray="6 8"/>
+<text x="760" y="148" text-anchor="end">11,5 V lävi</text>
+<line x1="0" y1="350" x2="760" y2="350" stroke="#f07a6a" stroke-opacity="0.7" stroke-width="2" stroke-dasharray="6 8"/>
+<text x="760" y="338" text-anchor="end" fill="#f07a6a">9,6 V nõrk</text>
+<line x1="0" y1="460" x2="760" y2="460" stroke="#2a2f36" stroke-width="2"/>
+<text x="0" y="504">11 viimast käivitust</text>
+</g>
+<rect x="10" y="250" width="38" height="210" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="64" y="240" width="38" height="220" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="118" y="260" width="38" height="200" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="172" y="240" width="38" height="220" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="226" y="255" width="38" height="205" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="280" y="250" width="38" height="210" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="334" y="265" width="38" height="195" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="388" y="250" width="38" height="210" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="442" y="265" width="38" height="195" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="496" y="260" width="38" height="200" rx="6" fill="rgba(121,184,242,0.55)"/><rect x="550" y="293" width="38" height="167" rx="6" fill="#f2b84b"/>
+</svg>
+</div>
+</section>
+
+<!-- 4 · drain while parked -->
+<section class="frame" data-f="4">
+<p class="brand">Car Battery Monitor</p>
+<p class="step">4/6</p>
+<h2>Midagi jäi sisse?</h2>
+<p class="lede">Seistes arvutab monitor, kui palju aku ööpäevas tühjeneb – ja hoiatab, kui see läheb tavalisest kiiremaks.</p>
+<div class="panel visual">
+<span class="sample">näidisandmed</span>
+<p class="caption">Tühjenemine seistes</p>
+<p class="figure" style="font-size:170px;margin:16px 0 24px">24<small>mV/ööp</small></p>
+<p class="lede" style="font-size:40px">Umbes <b style="color:var(--ink);font-weight:600">24 päeva</b> hoiatustasemeni 12,0 V</p>
+<svg viewBox="0 0 760 300" width="100%" style="margin-top:48px" aria-hidden="true">
+<g font-family="Cascadia Mono, Consolas, monospace" font-size="22" fill="#9aa1ab">
+<line x1="0" y1="40" x2="760" y2="40" stroke="#2a2f36"/><text x="0" y="28">12,6 V</text>
+<line x1="0" y1="240" x2="760" y2="240" stroke="#f07a6a" stroke-opacity="0.7" stroke-width="2" stroke-dasharray="6 8"/><text x="0" y="228" fill="#f07a6a">12,0 V hoiatus</text>
+<text x="0" y="284">täna</text><text x="760" y="284" text-anchor="end">+24 p</text>
+</g>
+<polyline points="0,72 70,80 140,86 210,95" fill="none" stroke="#79b8f2" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+<line x1="210" y1="95" x2="760" y2="240" stroke="#79b8f2" stroke-width="4" stroke-dasharray="4 12" stroke-linecap="round"/>
+<circle cx="210" cy="95" r="10" fill="#f2b84b"/>
+</svg>
+<p class="caption" style="margin-top:24px">Eelmine seisuperiood: 19 mV/ööp</p>
+</div>
+</section>
+
+<!-- 5 · live -->
+<section class="frame" data-f="5">
+<p class="brand">Car Battery Monitor</p>
+<p class="step">5/6</p>
+<h2>Vaata reaalajas</h2>
+<p class="lede">Iga 5 ms madalaim ja kõrgeim lugem jõuab graafikule: käivituse langus, laadimine ja lühikesed koormuspiigid.</p>
+<div class="visual" style="display:grid;gap:32px;justify-items:start"><div class="panel" style="padding:56px 40px 40px;width:100%">
+<span class="sample">näidisandmed</span>
+<svg viewBox="0 0 820 520" width="100%" aria-hidden="true">
+<g font-family="Cascadia Mono, Consolas, monospace" font-size="22" fill="#9aa1ab">
+<line x1="70" y1="60" x2="820" y2="60" stroke="#2a2f36"/><text x="58" y="68" text-anchor="end">15 V</text>
+<line x1="70" y1="180" x2="820" y2="180" stroke="#2a2f36"/><text x="58" y="188" text-anchor="end">13 V</text>
+<line x1="70" y1="300" x2="820" y2="300" stroke="#2a2f36"/><text x="58" y="308" text-anchor="end">11 V</text>
+<line x1="70" y1="420" x2="820" y2="420" stroke="#2a2f36"/><text x="58" y="428" text-anchor="end">9 V</text>
+<line x1="70" y1="96" x2="820" y2="96" stroke="#3a4048" stroke-width="2" stroke-dasharray="6 8"/>
+<text x="820" y="86" text-anchor="end">14,4 V laeb</text>
+<text x="70" y="480">−30 s</text><text x="820" y="480" text-anchor="end">nüüd</text>
+</g>
+<path d="M70,206 L300,206 L306,250 L312,372 L318,420 L326,392 L334,410 L342,386 L350,404 L360,380 L372,300 L392,200 L420,136 L460,108 L820,108 L820,92 L460,92 L420,118 L392,180 L372,272 L360,350 L350,370 L342,356 L334,382 L326,360 L318,396 L312,348 L306,226 L300,192 L70,192 Z" fill="rgba(121,184,242,0.28)"/>
+<polyline points="70,199 300,199 306,238 312,360 318,408 326,376 334,396 342,371 350,387 360,365 372,286 392,190 420,127 460,100 820,100" fill="none" stroke="#79b8f2" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="318" cy="408" r="10" fill="#f2b84b"/>
+<text x="334" y="452" font-family="Cascadia Mono, Consolas, monospace" font-size="26" fill="#f2b84b">käivitus 9,8 V</text>
+</svg>
+</div>
+<p class="chip">Laadimine korras · 14,21 V</p></div>
+</section>
+
+<!-- 6 · follow -->
+<section class="frame centered" data-f="6" style="gap:56px">
+<p class="brand">Car Battery Monitor</p>
+<p class="step">6/6</p>
+<h1>Car Battery Monitor</h1>
+<ul class="facts">
+<li>Pinge ja laetus telefonis</li>
+<li>Iga käivitus salvestatud</li>
+<li>Hoiatus, kui aku tühjeneb seistes</li>
+<li>Generaatori laadimise kontroll</li>
+<li>Oma Wi-Fi, andmed ei lahku autost</li>
+</ul>
+<p class="cta" style="margin-top:96px">Jälgi meid, et näha,<br>kui see <em>valmis saab</em>.</p>
+</section>
+
+<script>
+const n = new URLSearchParams(location.search).get('f') || '1';
+document.querySelector(`.frame[data-f="${n}"]`).classList.add('on');
+</script>
+</body>
+</html>

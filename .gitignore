@@ -1,0 +1,23 @@
+# PlatformIO build output
+.pio/
+
+# VS Code: machine-specific files (extensions.json stays)
+.vscode/.browse.c_cpp.db*
+.vscode/c_cpp_properties.json
+.vscode/launch.json
+.vscode/ipch/
+.vscode/settings.json
+
+# Wi-Fi password: copy include/wifi_secrets.example.h to this name
+include/wifi_secrets.h
+
+# Local tool output
+.hallmark/
+.playwright-mcp/
+
+# OS and editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
