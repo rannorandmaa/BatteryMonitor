@@ -1,0 +1,373 @@
+// Demo board: answers the dashboard's /api requests in the browser with sample data,
+// so the page runs without hardware. Inlined into demo/index.html by tools/make_demo.py.
+(() => {
+  const TZ = 'Europe/Tallinn';
+  const MIN = 60e3, HOUR = 3600e3, DAY = 86400e3;
+  const CYCLE_MS = 660e3;            // 600 s asleep + 60 s awake
+  const READINGS_PER_CYCLE = 6;      // one every 10 s while awake
+  const pageStart = Date.now();
+  const uptimeOffset = 23;           // seconds the "board" was already awake
+
+  // Seeded random numbers, so history stays the same between refreshes.
+  function rng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const hash = n => rng(Math.floor(n) * 2654435761)();
+  const between = (r, lo, hi) => lo + r() * (hi - lo);
+
+  // ---- Tallinn time formatting ----
+  const partsFmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset'
+  });
+  function parts(ms) {
+    const p = {};
+    for (const {type, value} of partsFmt.formatToParts(new Date(ms))) p[type] = value;
+    const m = /GMT([+-])(\d+)/.exec(p.timeZoneName || '');
+    p.offsetHours = m ? Number(m[2]) * (m[1] === '-' ? -1 : 1) : 2;
+    return p;
+  }
+  const isoLocal = ms => {
+    const p = parts(ms);
+    return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}+0${p.offsetHours}:00`;
+  };
+  const dateLocal = ms => { const p = parts(ms); return `${p.year}-${p.month}-${p.day}`; };
+  const displayLocal = ms => {
+    const p = parts(ms);
+    return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}:${p.second} ${p.offsetHours === 3 ? 'EEST' : 'EET'}`;
+  };
+  const localHour = ms => Number(parts(ms).hour);
+
+  // ---- drives over the last 100 days; none in the last 30 h, so the battery reads as rested ----
+  const dayZero = Math.floor(pageStart / DAY) * DAY;
+  const drives = [];
+  for (let d = 100; d >= 1; d--) {
+    const r = rng(dayZero / DAY - d);
+    const count = r() < 0.15 ? 0 : r() < 0.6 ? 1 : r() < 0.85 ? 2 : 3;
+    const hours = [7.5, 12.5, 17.5].slice(0, count);
+    for (const h of hours) {
+      const start = dayZero - d * DAY + (h + between(r, -1, 1.5)) * HOUR - 2 * HOUR;
+      const length = between(r, 12, 55) * MIN;
+      drives.push({
+        start, end: start + length,
+        before: between(r, 12.52, 12.72), min: between(r, 9.9, 10.4),
+        belowMs: Math.round(between(r, 110, 180)) * 5, after: between(r, 14.82, 15.12),
+        peak: between(r, 14.95, 15.15), captured: r() < 0.8
+      });
+    }
+  }
+  const recent = drives.filter(x => x.end < pageStart - 30 * HOUR);
+  const lastDrive = recent[recent.length - 1];
+  const parkedSince = lastDrive.end;
+
+  // Resting voltage after the last drive: surface charge fades, then a slow 11 mV/day drain.
+  function restingVoltage(ms) {
+    const hours = (ms - parkedSince) / HOUR;
+    const surface = 0.22 * Math.exp(-hours / 0.8);
+    const wander = Math.sin(ms / (5 * HOUR) * Math.PI * 2) * 0.003 + Math.sin(ms / (37 * MIN)) * 0.006;
+    return 12.725 - 0.011 * hours / 24 + surface + wander + (hash(ms / 1000) - 0.5) * 0.01;
+  }
+
+  // Readings follow the real cycle: 6 readings, 10 s apart, at the start of every 11 minutes.
+  function readingTimes(count, until) {
+    const out = [];
+    const phase = (pageStart - uptimeOffset * 1000) % CYCLE_MS;
+    let cycle = Math.floor((until - phase) / CYCLE_MS) * CYCLE_MS + phase;
+    while (out.length < count) {
+      for (let i = READINGS_PER_CYCLE - 1; i >= 0 && out.length < count; i--) {
+        const t = cycle + i * 10e3;
+        if (t <= until) out.push(t);
+      }
+      cycle -= CYCLE_MS;
+    }
+    return out; // newest first
+  }
+  const latestReadingTime = () => readingTimes(1, Date.now())[0];
+
+  // ---- sample data per endpoint ----
+  const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true};
+  const soc = v => {
+    const table = [[11.80, 0], [11.95, 10], [12.05, 20], [12.15, 30], [12.25, 40], [12.35, 50],
+                   [12.45, 60], [12.55, 70], [12.65, 80], [12.75, 90], [12.85, 100]];
+    if (v <= table[0][0]) return 0;
+    for (let i = 1; i < table.length; i++) {
+      if (v <= table[i][0]) {
+        const f = (v - table[i - 1][0]) / (table[i][0] - table[i - 1][0]);
+        return Math.round(table[i - 1][1] + f * (table[i][1] - table[i - 1][1]));
+      }
+    }
+    return 100;
+  };
+  function battery() {
+    const v = restingVoltage(latestReadingTime());
+    return {state: 'rested', soc: soc(v), rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v};
+  }
+  const elapsed = () => Math.floor((Date.now() - pageStart) / 1000);
+
+  function status() {
+    const e = elapsed();
+    return {
+      state: 'monitoring', timezone: TZ, local_time: displayLocal(Date.now()),
+      voltage_v: Number(restingVoltage(latestReadingTime()).toFixed(3)),
+      measurement_age_s: e % 10, filesystem_ready: true, logging_failed: false,
+      uptime_s: uptimeOffset + e, sleep_in_s: 60 - ((uptimeOffset + e) % 60), next_check_in_s: 10 - (e % 10),
+      sleep_s: settings.sleep_s, deep_sleep_enabled: true, live_active: live.active(),
+      storage_total_bytes: 1441792, storage_used_bytes: 331776 + e * 26, battery: battery()
+    };
+  }
+
+  function todayStats() {
+    const now = Date.now();
+    const midnight = now - (localHour(now) * HOUR + (now % HOUR));
+    const times = readingTimes(400, now).filter(t => t >= midnight);
+    const values = (times.length ? times : [latestReadingTime()]).map(restingVoltage);
+    const sum = values.reduce((a, b) => a + b, 0);
+    return {
+      min_v: Math.min(...values), max_v: Math.max(...values), avg_v: values.length ? sum / values.length : null,
+      rested_min_v: Math.min(...values), readings: values.length, starts: 0
+    };
+  }
+
+  function health() {
+    const now = Date.now();
+    const restedHours = (now - parkedSince - 2 * HOUR) / HOUR;
+    const v = restingVoltage(latestReadingTime());
+    const t = todayStats();
+    const round = (x, n) => x === null ? null : Number(x.toFixed(n));
+    return {
+      battery: battery(),
+      charging: {now: false, voltage_v: round(lastDrive.peak - 0.06, 2), peak_v: round(lastDrive.peak, 2), verdict: 'ok',
+                 since_s: Math.floor((now - parkedSince) / 1000), ripple_v: 0.09, noise_v: 0.06},
+      drain: {v_per_day: 0.011, hours: Number(restedHours.toFixed(1)), points: Math.floor(restedHours * 33),
+              collecting: true, previous_v_per_day: 0.013,
+              days_to_warning: Number(((v - settings.low_warn_v) / 0.011).toFixed(1)), elevated: false},
+      drives: driveSummary(), parked: parked(),
+      today: {min_v: round(t.min_v, 3), max_v: round(t.max_v, 3), avg_v: round(t.avg_v, 3),
+              rested_min_v: round(t.rested_min_v, 3), readings: t.readings, starts: t.starts},
+      crank_v: settings.crank_v
+    };
+  }
+
+  function logsCsv() {
+    const rows = readingTimes(50, Date.now()).reverse()
+      .map(t => `${isoLocal(t)},${restingVoltage(t).toFixed(3)}`);
+    return ['timestamp_local,voltage_v', ...rows].join('\n') + '\n';
+  }
+
+  function startsCsv(limit) {
+    const rows = recent.slice(-limit).map(x => x.captured
+      ? `${isoLocal(x.start)},captured,${x.before.toFixed(2)},${x.min.toFixed(2)},${x.belowMs},${x.after.toFixed(2)}`
+      : `${isoLocal(x.start)},inferred,${x.before.toFixed(2)},,,${x.after.toFixed(2)}`);
+    return ['timestamp_local,type,before_v,min_v,below_ms,after_v', ...rows].join('\n') + '\n';
+  }
+
+  function dailyCsv(days) {
+    const rows = [];
+    const today = dateLocal(Date.now());
+    for (let d = days; d >= 1; d--) {
+      const date = dateLocal(Date.now() - d * DAY);
+      if (date === today) continue;
+      const r = rng(Number(date.replaceAll('-', '')));
+      const dayDrives = recent.filter(x => dateLocal(x.start) === date);
+      const rest = between(r, 12.58, 12.70);
+      const min = dayDrives.length ? Math.min(...dayDrives.map(x => x.min)) : rest - between(r, 0.01, 0.04);
+      const max = dayDrives.length ? Math.max(...dayDrives.map(x => x.peak)) : rest + between(r, 0.02, 0.15);
+      const avg = rest + dayDrives.length * between(r, 0.02, 0.06) + 0.03;
+      rows.push(`${date},${min.toFixed(3)},${max.toFixed(3)},${avg.toFixed(3)},${(rest - 0.02).toFixed(3)},${Math.round(between(r, 770, 790))},${dayDrives.length}`);
+    }
+    return ['date,min_v,max_v,avg_v,rested_min_v,readings,starts', ...rows].join('\n') + '\n';
+  }
+
+  function tripsCsv(limit) {
+    const rows = recent.slice(-limit).map(x => {
+      const minutes = Math.round((x.end - x.start) / MIN);
+      return `${isoLocal(x.start)},drive,${minutes},${x.peak.toFixed(2)},${(x.peak - between(rng(x.start), 0.05, 0.12)).toFixed(2)},${x.before.toFixed(2)}`;
+    });
+    return ['timestamp_local,type,minutes,peak_v,avg_v,before_v', ...rows].join('\n') + '\n';
+  }
+
+  // Same checks as the firmware: hourly averages since parking, when they level off,
+  // and the fall rate 3 to 8 h after parking.
+  function parked() {
+    const now = Date.now();
+    const count = Math.min(48, Math.floor((now - parkedSince) / HOUR) + 1);
+    const hours = [];
+    for (let h = 0; h < count; h++) {
+      let sum = 0, n = 0;
+      for (let t = parkedSince + h * HOUR + 5 * MIN; t < Math.min(parkedSince + (h + 1) * HOUR, now); t += 11 * MIN) {
+        sum += restingVoltage(t);
+        n++;
+      }
+      hours.push(n ? Number((sum / n).toFixed(3)) : null);
+    }
+    let settled = null;
+    for (let h = 1; h + 2 < hours.length; h++) {
+      if ((hours[h] - hours[h + 1]) * 1000 < 3 && (hours[h + 1] - hours[h + 2]) * 1000 < 3) { settled = h; break; }
+    }
+    const pts = hours.slice(3, 9).map((v, i) => [i + 3.5, v]).filter(pt => pt[1] !== null);
+    let early = null;
+    if (pts.length >= 3) {
+      const n = pts.length, st = pts.reduce((a, q) => a + q[0], 0), sv = pts.reduce((a, q) => a + q[1], 0);
+      const stt = pts.reduce((a, q) => a + q[0] * q[0], 0), stv = pts.reduce((a, q) => a + q[0] * q[1], 0);
+      early = Number((-(n * stv - st * sv) / (n * stt - st * st) * 1000).toFixed(1));
+    }
+    return {since_s: Math.floor((now - parkedSince) / 1000), hours, settled_h: settled, early_mv_h: early,
+            verdict: early === null ? null : early > 8 ? 'awake' : 'ok', awake_mv_h: 8,
+            previous: {settled_h: 3, early_mv_h: 1.4}};
+  }
+
+  function driveSummary() {
+    const now = Date.now();
+    const week = recent.filter(x => now - x.start < 7 * DAY).map(x => Math.round((x.end - x.start) / MIN));
+    const last = recent[recent.length - 1];
+    return {driving_now: false, current_min: null,
+            week: {count: week.length, short: week.filter(m => m < 10).length,
+                   minutes: week.reduce((a, b) => a + b, 0), longest_min: Math.max(0, ...week)},
+            mostly_short: false, short_min: 10,
+            last: {start: isoLocal(last.start), minutes: Math.round((last.end - last.start) / MIN), charger: false}};
+  }
+
+  function network() {
+    const e = elapsed();
+    return {
+      ap: {name: 'CarBatteryMonitor', address: '192.168.4.1', clients: 1},
+      hotspot: {configured: true, name: 'Car hotspot', state: 'connected', address: '192.168.43.27',
+                rssi: -50 - Math.round(hash(Math.floor(e / 5)) * 6), connected_s: uptimeOffset + e - 4,
+                retry_s: null, clock_synced_s: uptimeOffset + e - 3},
+      mqtt: {configured: true, host: 'mqtt.example.com', port: 8883, tls: true, connected: true, error: 0, tried: true,
+             connected_s: uptimeOffset + e - 2, published_s: e % 10, topic: 'car_battery/car_battery_a1b2c3/state'}
+    };
+  }
+
+  // ---- live: 5 ms steps; every 45 s an engine start, about 15 s of charging, then engine off ----
+  const STEP_MS = 5;
+  const liveStart = Date.now();
+  const live = {
+    lastPoll: 0,
+    active() { return Date.now() - this.lastPoll < 5000; },
+    seq() { return Math.floor((Date.now() - liveStart) / STEP_MS); }
+  };
+  function liveVolts(seq) {
+    const t = (seq * STEP_MS / 1000) % 45;   // seconds into the 45 s scene
+    const rest = restingVoltage(Date.now());
+    if (t < 4) return rest;
+    if (t < 4.4) return rest - (t - 4) * 0.5;                           // ignition on: pumps and glow plugs
+    if (t < 4.5) return 10.1 + (hash(seq) - 0.5) * 0.3;                 // crank
+    if (t < 5.2) return 10.1 + (t - 4.5) / 0.7 * 1.7 + Math.sin(t * 60) * 0.12;
+    if (t < 8.5) return 11.82 + (t - 5.2) * 0.07;                       // running, charging not started yet
+    if (t < 9.3) return 12.05 + (t - 8.5) / 0.8 * 3.0;                  // charging ramps up
+    if (t < 25) return 15.08 + Math.sin(t * 0.9) * 0.025;
+    return 12.92 - (t - 25) * 0.006;                                    // engine off, surface charge
+  }
+  function liveResponse(since) {
+    const seq = live.seq();
+    let from = since === null || since > seq ? seq : since;
+    if (seq - from > 600) from = seq - 600;
+    const b = [];
+    for (let i = from; i < seq; i++) {
+      const v = liveVolts(i);
+      const charging = v > 13;
+      const spread = (charging ? 0.09 : 0.05) * (0.6 + hash(i * 7) * 0.8);
+      const avg = v + (hash(i * 3) - 0.5) * 0.02;
+      b.push(Math.round((avg - spread / 2) * 1000), Math.round((avg + spread / 2) * 1000), Math.round(avg * 1000));
+    }
+    return {from, seq, step_us: STEP_MS * 1000, rate: 18400 + Math.round(hash(seq / 200) * 900), b, c: []};
+  }
+
+  const firmware = {auto: true, checkedAt: pageStart - 2 * HOUR - 14 * MIN};
+
+  // ---- request routing ----
+  const json = body => new Response(JSON.stringify(body), {status: 200, headers: {'Content-Type': 'application/json'}});
+  const text = (body, status = 200, type = 'text/plain') => new Response(body, {status, headers: {'Content-Type': type}});
+  const realFetch = window.fetch.bind(window);
+
+  async function handle(url, options) {
+    const method = (options.method || 'GET').toUpperCase();
+    const form = options.body instanceof URLSearchParams ? options.body : new URLSearchParams(options.body || '');
+    await new Promise(resolve => setTimeout(resolve, 40 + Math.random() * 80)); // feels like a network
+    switch (url.pathname) {
+      case '/api/status': return json(status());
+      case '/api/health': return json(health());
+      case '/api/network': return json(network());
+      case '/api/logs': return text(logsCsv(), 200, 'text/csv');
+      case '/api/starts': return text(startsCsv(40), 200, 'text/csv');
+      case '/api/daily': return text(dailyCsv(90), 200, 'text/csv');
+      case '/api/trips': return text(tripsCsv(30), 200, 'text/csv');
+      case '/api/live':
+        live.lastPoll = Date.now();
+        return json(liveResponse(url.searchParams.has('since') ? Number(url.searchParams.get('since')) : null));
+      case '/api/settings':
+        if (method === 'POST') {
+          const n = key => Number(form.get(key));
+          if (form.has('sleep_s')) settings.sleep_s = n('sleep_s');
+          if (form.has('awake_s')) settings.awake_s = n('awake_s');
+          if (form.has('measure_s')) settings.measure_s = n('measure_s');
+          if (form.has('low_warn_v')) settings.low_warn_v = n('low_warn_v');
+          if (form.has('crank_v')) settings.crank_v = n('crank_v');
+        }
+        return json(settings);
+      case '/api/calibrate':
+        if (form.has('reset')) settings.calibration = 1;
+        else {
+          const actual = Number(form.get('actual'));
+          if (!(actual >= 5 && actual <= 20)) return text('Enter the multimeter reading in volts (5-20 V).', 400);
+          const factor = settings.calibration * actual / restingVoltage(Date.now());
+          if (factor < 0.8 || factor > 1.2) return text('That would change readings by more than 20%. Check the multimeter and wiring.', 400);
+          settings.calibration = Number(factor.toFixed(4));
+        }
+        return json(settings);
+      case '/api/clock': return text('Clock set and saved (Europe/Tallinn display).');
+      case '/api/update':
+        if (method === 'POST' && form.get('action') === 'auto') firmware.auto = form.get('value') === '1';
+        else if (method === 'POST' && form.get('action') === 'check') firmware.checkedAt = Date.now();
+        else if (method === 'POST') return text('Not available in the demo: there is no board to update.', 403);
+        return json({version: 'v1.0.0', release_build: true, repo: 'rannorandmaa/BatteryMonitor', auto: firmware.auto,
+                     online: true, latest: 'v1.0.0', newer: false, checked_s: Math.floor((Date.now() - firmware.checkedAt) / 1000),
+                     status: 'up_to_date', message: ''});
+      case '/api/firmware': return text('Not available in the demo: there is no board to update.', 403);
+      case '/api/connections':
+        if (method === 'POST') return text('Not available in the demo: the sample board keeps its connections.', 403);
+        return json({ap_name: 'CarBatteryMonitor', ap_password_default: false, hotspot_ssid: 'Car hotspot',
+                     hotspot_password_set: true, mqtt_host: 'mqtt.example.com', mqtt_port: 8883, mqtt_tls: true,
+                     mqtt_user: 'car', mqtt_password_set: true});
+      case '/api/logs/clear':
+      case '/api/format': return text('Not available in the demo: the sample data cannot be erased.', 403);
+      case '/voltages.csv': return text(logsCsv(), 200, 'text/csv');
+      case '/starts.csv': return text(startsCsv(1000), 200, 'text/csv');
+      case '/daily.csv': return text(dailyCsv(90), 200, 'text/csv');
+      case '/trips.csv': return text(tripsCsv(1000), 200, 'text/csv');
+      default: return text('Not found.', 404);
+    }
+  }
+
+  window.fetch = (input, options = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+    const known = url.pathname.startsWith('/api/') || /^\/(voltages|starts|daily|trips)\.csv$/.test(url.pathname);
+    if (url.origin !== location.origin || !known) return realFetch(input, options);
+    if (options.signal && options.signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    return handle(url, options);
+  };
+
+  // CSV download links point at the board; build the files here instead.
+  document.addEventListener('click', async event => {
+    const link = event.target.closest && event.target.closest('a[download]');
+    if (!link || !/^\/(voltages|starts|daily|trips)\.csv$/.test(link.getAttribute('href'))) return;
+    event.preventDefault();
+    const response = await handle(new URL(link.getAttribute('href'), location.href), {});
+    const blob = new Blob([await response.text()], {type: 'text/csv'});
+    const temp = document.createElement('a');
+    temp.href = URL.createObjectURL(blob);
+    temp.download = link.getAttribute('download');
+    document.body.append(temp);
+    temp.click();
+    temp.remove();
+    setTimeout(() => URL.revokeObjectURL(temp.href), 1000);
+  }, true);
+})();

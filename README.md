@@ -7,10 +7,12 @@ ESP32-C3 firmware that watches a 12 V car battery and shows the results on a pho
 ## Features
 
 - **Voltage log.** By default the board stays awake for 60 s, takes a reading every 10 s, then sleeps for 10 minutes. Readings go to `voltages.csv` in LittleFS. The log rotates at 35% of the flash, so logging never stops for lack of space.
-- **State of charge.** Estimated from the resting voltage of a flooded lead-acid battery. The battery counts as rested 2 h after the last charge.
+- **State of charge.** Estimated from the resting voltage of an AGM battery. The battery counts as rested 2 h after the last charge.
 - **Engine start capture.** A background task samples the ADC as fast as it can. It records the voltage before each crank, the lowest voltage during it, how long it stayed below the threshold and the voltage afterwards (`starts.csv`). A start that happens while the board sleeps is logged as *inferred* when charging is detected.
 - **Drain while parked.** A least-squares fit over rested readings gives millivolts lost per day and the days left until the warning level. It needs at least 6 h and 12 readings.
-- **Charging system check.** Shows the alternator voltage on the last drive, flags undercharging (below 13.4 V) and overcharging (above 14.8 V), and gives an experimental ripple estimate.
+- **Drives.** Each charging period is logged as a drive (`trips.csv`): start, duration, highest and average charging voltage, and the resting voltage before it. The board stays awake while the engine runs (up to 3 h), so durations are accurate. A weekly summary warns when most drives are under 10 min and none reach 30 min, which usually means the battery is not getting recharged.
+- **After parking.** Hourly average voltage for 48 h after each drive. It shows when the voltage levelled off and how fast it fell 3 to 8 h after parking. Faster than 8 mV/h suggests something kept the car awake. Cold nights also lower the voltage, so treat a single warning as a hint.
+- **Charging system check.** Shows the alternator voltage on the last drive, flags undercharging (drive peak below 13.6 V) and overcharging (above 15.5 V; tuned for an Audi SQ7 whose AGM charging runs at about 15.1 V in the cold), and gives an experimental ripple estimate.
 - **Daily summaries.** One row per day in `daily.csv`: min, max, average, lowest rested voltage, number of readings and number of starts.
 - **Live view.** Min, max and average for every 5 ms, drawn as a chart over 5 s to 10 min. Use it to see cranking dips and load spikes. The board stays awake while the Live tab is open.
 - **Settings in the browser.** Sleep and awake times, the reading interval, the low-voltage warning, the crank threshold, calibration against a multimeter, clock setting, clearing the logs and formatting the flash.
@@ -42,13 +44,13 @@ The divider scales 14.4 V down to about 1.31 V at the ADC, well inside the calib
 ## Build and flash
 
 1. Install [PlatformIO](https://platformio.org/) (the VS Code extension or the CLI).
-2. Create the Wi-Fi secrets file, which Git ignores:
+2. Optional: create the secrets file, which Git ignores, to give the board its first network settings:
 
    ```sh
    cp include/wifi_secrets.example.h include/wifi_secrets.h
    ```
 
-   Set `AP_PASSWORD` to 8–63 characters. A shorter password stops the build.
+   On first boot the board saves these values. After that they are changed in **Settings → Connections** and survive firmware updates. Without the file, the board Wi-Fi password is `batterymonitor`; change it in Settings.
 3. Build and upload:
 
    ```sh
@@ -62,6 +64,8 @@ The divider scales 14.4 V down to about 1.31 V at the ADC, well inside the calib
 | --- | --- |
 | `esp32-c3-devkitm-1` (default) | Normal firmware with the deep sleep cycle |
 | `esp32-c3-nosleep` | Stays awake with Wi-Fi on, for bench testing (`pio run -e esp32-c3-nosleep -t upload`) |
+
+To set up a new board without building, flash `firmware-full.bin` from a [release](https://github.com/rannorandmaa/BatteryMonitor/releases) at address 0x0, for example with `esptool.py --chip esp32c3 write_flash 0x0 firmware-full.bin` or the [web flasher](https://espressif.github.io/esptool-js/).
 
 Do not run `uploadfs`. The web page is compiled into the firmware, and `uploadfs` would overwrite the log filesystem.
 
@@ -95,6 +99,7 @@ All timestamps are in Europe/Tallinn local time with an explicit UTC offset (`+0
 | --- | --- |
 | `voltages.csv` (plus `voltages.1.csv` after rotation) | `timestamp_local,voltage_v` |
 | `starts.csv` | `timestamp_local,type,before_v,min_v,below_ms,after_v` |
+| `trips.csv` | `timestamp_local,type,minutes,peak_v,avg_v,before_v` (type is `drive`, or `charger` for charging over 4 h) |
 | `daily.csv` | `date,min_v,max_v,avg_v,rested_min_v,readings,starts` |
 
 The dashboard downloads each file. The voltage download joins the rotated file and the current one.
@@ -113,13 +118,48 @@ The dashboard downloads each file. The voltage download joins the rotated file a
 | `POST /api/logs/clear` | Delete all logs (`confirm=ERASE`) |
 | `POST /api/format` | Format the flash (`confirm=FORMAT`) |
 
+## Home Assistant (MQTT)
+
+Leave a phone in the car with its hotspot on and the board joins it while it is awake. It keeps its own `CarBatteryMonitor` access point running as well. Once it is online it:
+
+- sets its clock from the internet, so you no longer need **Set clock from this device**;
+- publishes the latest reading to MQTT with Home Assistant discovery. The entities appear under a **Car battery** device: voltage, state, state of charge, drive-peak charging voltage, parked drain, today's lowest and highest voltage, starts today, and details of the last start.
+
+Set the hotspot and MQTT server in **Settings → Connections** (or, before the first flash, in `include/wifi_secrets.h`). The phone uses mobile data, so the broker must be reachable from the internet: forward a TLS port to Mosquitto on Home Assistant, or bridge a cloud broker into it. Use `MQTT_TLS 1`; add `MQTT_CA_CERT` so the board also checks the server certificate.
+
+State is retained on `car_battery/<id>/state`, so Home Assistant keeps the last values while the board sleeps. The **Awake** entity shows when it is online, which is about 1 minute in every 11 with the default settings. If the hotspot is missing, the board tries for 20 s and then again every 2 minutes.
+
+## Firmware updates
+
+Release builds update themselves from this repository's [GitHub releases](https://github.com/rannorandmaa/BatteryMonitor/releases). While the phone hotspot gives internet, the board checks every 6 hours. When a newer version is out, it installs `firmware.bin` once the car is parked and restarts. Logs, settings and network settings are kept. The download is checked against the GitHub root certificates in `include/github_roots.h`, and the board verifies the image before it switches to it.
+
+**Settings → Firmware** shows the installed version and the latest release. It has buttons to check or install now, and a switch for automatic updates. Without internet, upload `firmware.bin` from a release under **Install from a file**.
+
+Builds made locally are versioned `dev` and never update themselves, so they don't overwrite firmware you are testing. Install a release from Settings to switch a board to automatic updates.
+
+### Publishing a release
+
+Push a version tag. The **Release firmware** workflow builds it and publishes a GitHub release with `firmware.bin` (for updates), `firmware-full.bin` (for flashing a new board at 0x0) and `SHA256SUMS.txt`:
+
+```sh
+git tag v1.1.0
+git push origin v1.1.0
+```
+
+Tags like `v1.1.0-beta` become pre-releases, which boards ignore. Releases are built without `wifi_secrets.h`, so they contain no passwords. If GitHub changes its certificate provider, regenerate the roots with `python tools/make_github_roots.py`.
+
+## Demo page
+
+`demo/index.html` is the board's dashboard running on sample data, with no hardware needed: a rested AGM battery, recent engine starts, 90 days of history, a live view that replays an engine start every 45 s, and connected hotspot and MQTT. It is a single file with no dependencies, so any static web server can host it. Rebuild it after changing the dashboard with `python tools/make_demo.py`; the sample data comes from `tools/demo_board.js`.
+
 ## Limitations
 
 - **The clock is approximate.** There is no battery-backed RTC. After power loss, time resumes from the last checkpoint, so the time the board was unpowered is missing from the log.
 - **Starts are only captured while the board is awake.** A start during deep sleep becomes an *inferred* row without crank data.
-- **State of charge assumes a flooded lead-acid battery at about 25 °C.** AGM batteries and cold weather read differently.
+- **State of charge assumes an AGM battery at about 25 °C.** Flooded batteries and cold weather read lower.
 - **The ripple estimate is experimental.**
-- **Security is the Wi-Fi password.** Anyone who has it can read the logs, change the settings and erase the flash.
+- **Security is the Wi-Fi password.** Anyone who has it can read the logs, change the settings, erase the flash and install firmware from a file. Change the default password.
+- **A bad release can stop a board.** There is no automatic rollback. If an update fails to start, flash `firmware-full.bin` over USB.
 - **Watch the power bank.** Some power banks switch off at deep sleep currents. Check that yours stays on through several sleep cycles.
 
 ## Project layout
@@ -127,7 +167,11 @@ The dashboard downloads each file. The voltage download joins the rotated file a
 ```text
 src/main.cpp            firmware: sampling, logging, health, web server
 include/web_ui.h        the dashboard (HTML, CSS and JS in one PROGMEM string)
-include/wifi_secrets.example.h
+include/github_roots.h  root certificates for updates (tools/make_github_roots.py)
+include/wifi_secrets.example.h  optional first-boot network settings
+tools/                  demo page and certificate generators
+demo/index.html         the dashboard on sample data
+.github/workflows/      CI build, and releases from version tags
 platformio.ini          build environments
 docs/images/            README screenshots
 marketing/              Instagram story frames and video

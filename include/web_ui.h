@@ -129,11 +129,13 @@ main { display: grid; gap: var(--space-xl); padding-block: var(--space-xl) var(-
 .logs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--space-md) var(--gap-columns); align-items: start; }
 .logs__head { display: grid; gap: var(--space-md); justify-items: start; }
 .logs__head h2 { margin-bottom: var(--space-xs); }
-.logs__body { display: grid; gap: var(--space-md); }
+.logs > * { min-width: 0; }
+.logs__body { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-md); }
 .downloads { display: flex; flex-wrap: wrap; gap: var(--space-xs); }
 tbody tr { transition: background-color var(--dur-micro) var(--ease-out); }
 @media (hover: hover) { tbody tr:hover { background: var(--color-paper-2); } }
-.log-scroll { border-block: var(--rule-hair) solid var(--color-rule); }
+.narrow-only { display: none; }
+.log-scroll { border-block: var(--rule-hair) solid var(--color-rule); overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: var(--space-xs) var(--space-md); text-align: left; border-bottom: var(--rule-hair) solid var(--color-rule); }
 thead { position: sticky; top: 0; z-index: var(--z-sticky); }
@@ -158,6 +160,15 @@ h3 { margin: 0; font-size: var(--text-md); font-weight: 500; line-height: 1.3; }
 .storage-meter { height: 6px; border-radius: 3px; background: var(--color-paper-3); overflow: hidden; }
 .storage-meter span { display: block; height: 100%; width: 0; background: var(--color-cool); transition: width var(--dur-short) var(--ease-out); }
 .settings__wide { grid-column: 1 / -1; }
+.net { display: grid; margin: 0; }
+.net > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2xs) var(--space-md); padding: var(--space-sm) 0; border-top: var(--rule-hair) solid var(--color-rule); }
+.net > div:first-child { padding-top: 0; border-top: 0; }
+.net dt { font-size: var(--text-sm); color: var(--color-muted); }
+.net dd { margin: 0; }
+.net__name { grid-column: 1; font-family: var(--font-measured); color: var(--color-ink); overflow-wrap: anywhere; }
+.net__state { grid-column: 2; grid-row: 1 / span 2; align-self: center; font-size: var(--text-sm); font-weight: 500; color: var(--color-muted); white-space: nowrap; }
+.net__detail { grid-column: 1 / -1; font-size: var(--text-sm); color: var(--color-muted); }
+.net__detail:empty { display: none; }
 
 /* forms */
 .form { display: grid; gap: var(--space-sm); }
@@ -170,6 +181,12 @@ h3 { margin: 0; font-size: var(--text-md); font-weight: 500; line-height: 1.3; }
 .form--inline { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
 .form--inline .btn { margin-top: 0; }
 .card__actions { display: flex; flex-wrap: wrap; gap: var(--space-xs); }
+.field input[type="text"], .field input[type="password"] { width: min(13rem, 46vw); text-align: left; font-family: inherit; }
+.form label.check, label.check { display: flex; align-items: center; gap: var(--space-xs); font-size: var(--text-sm); color: var(--color-ink-2); cursor: pointer; }
+.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--color-accent); }
+#conn-warning:empty { display: none; }
+.file { max-width: 100%; color: var(--color-ink-2); font-size: var(--text-sm); }
+.file::file-selector-button { margin-right: var(--space-sm); min-height: 36px; padding: 0 var(--space-md); border: var(--rule-hair) solid var(--color-rule-2); border-radius: var(--radius-pill); background: var(--color-paper); color: var(--color-ink); font: inherit; cursor: pointer; }
 
 /* health */
 .health-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap-columns); align-items: stretch; }
@@ -180,6 +197,10 @@ h3 { margin: 0; font-size: var(--text-md); font-weight: 500; line-height: 1.3; }
 .chart-card { margin: 0; display: grid; gap: var(--space-xs); padding: var(--space-md); border: var(--rule-hair) solid var(--color-rule); border-radius: var(--radius-card); background: var(--color-paper-2); }
 .chart-card canvas { display: block; width: 100%; height: 240px; }
 #daily-canvas { height: 300px; }
+.drive-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-md); margin: 0; }
+.drive-stats > div { display: grid; gap: var(--space-2xs); align-content: space-between; }
+.drive-stats dt { font-size: var(--text-sm); color: var(--color-muted); }
+.drive-stats dd { margin: 0; font-family: var(--font-measured); font-size: var(--text-xl); font-variant-numeric: tabular-nums slashed-zero; color: var(--color-ink); }
 .table-num th:not(:first-child), .table-num td:not(:first-child) { text-align: right; }
 td.muted { color: var(--color-muted); font-family: var(--font-body); }
 
@@ -221,6 +242,14 @@ footer.container { padding-block: 0; }
   .downloads, .downloads .btn { width: 100%; }
   .card .btn, .form .btn { align-self: stretch; justify-self: stretch; }
   .form--inline { grid-template-columns: minmax(0, 1fr); }
+  th, td { padding: var(--space-xs) var(--space-2xs); }
+  th:first-child, td:first-child { padding-left: 0; }
+  th:last-child, td:last-child { padding-right: 0; }
+  .wide-only { display: none; }
+  .drive-stats dd { font-size: var(--text-md); }
+  .narrow-only { display: inline; }
+  th { white-space: normal; vertical-align: bottom; }
+  .chart-card { padding: var(--space-sm); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; }
@@ -279,8 +308,53 @@ footer.container { padding-block: 0; }
 </section>
 </div>
 <section id="view-settings" class="view" aria-labelledby="settings-title" hidden>
-<div><h2 id="settings-title">Settings</h2><p class="meta">Clock, monitoring, calibration and log storage for this board, applied immediately</p></div>
+<div><h2 id="settings-title">Settings</h2><p class="meta">Network, clock, monitoring, calibration and log storage for this board, applied immediately</p></div>
 <div class="settings">
+<section class="card" aria-labelledby="net-title">
+<h3 id="net-title">Network</h3>
+<dl class="net">
+<div><dt>Board Wi-Fi</dt><dd id="net-ap-name" class="net__name">--</dd><dd id="net-ap-state" class="net__state">--</dd><dd id="net-ap-detail" class="net__detail"></dd></div>
+<div><dt>Phone hotspot</dt><dd id="net-hotspot-name" class="net__name">--</dd><dd id="net-hotspot-state" class="net__state">--</dd><dd id="net-hotspot-detail" class="net__detail"></dd></div>
+<div><dt>MQTT to Home Assistant</dt><dd id="net-mqtt-name" class="net__name">--</dd><dd id="net-mqtt-state" class="net__state">--</dd><dd id="net-mqtt-detail" class="net__detail"></dd></div>
+</dl>
+<p id="net-message" class="message" role="status"></p>
+<p class="meta">The hotspot and MQTT connect only while the board is awake. Change names and passwords under Connections.</p>
+</section>
+<section class="card" aria-labelledby="fw-title">
+<h3 id="fw-title">Firmware</h3>
+<dl class="card__figure"><dt>Installed version</dt><dd id="fw-version">--</dd></dl>
+<p id="fw-status">Loading</p>
+<label class="check" for="fw-auto"><input id="fw-auto" type="checkbox"> Install new releases automatically</label>
+<div class="card__actions"><button id="fw-check" class="btn" type="button">Check for updates</button><button id="fw-install" class="btn btn--primary" type="button" hidden>Install</button></div>
+<p id="fw-message" class="message" role="status"></p>
+<div class="card__row">
+<h3>Install from a file</h3>
+<p>Upload firmware.bin from a release on GitHub, for example when the board has no internet.</p>
+<form id="fw-upload-form" class="form" novalidate>
+<input id="fw-file" class="file" type="file" accept=".bin,application/octet-stream" aria-label="Firmware file">
+<button id="fw-upload" class="btn" type="submit">Upload and install</button>
+</form>
+<p id="fw-upload-message" class="message" role="status"></p>
+</div>
+<p id="fw-source" class="meta"></p>
+</section>
+<section class="card" aria-labelledby="conn-title">
+<h3 id="conn-title">Connections</h3>
+<p id="conn-warning" class="caution" role="status"></p>
+<form id="conn-form" class="form" novalidate>
+<label for="conn-ap">Board Wi-Fi password<span class="field"><input id="conn-ap" name="ap_password" type="password" minlength="8" maxlength="63" autocomplete="new-password" placeholder="unchanged"></span></label>
+<label for="conn-ssid">Phone hotspot name<span class="field"><input id="conn-ssid" name="hotspot_ssid" type="text" maxlength="32" autocomplete="off" placeholder="off"></span></label>
+<label for="conn-hpass">Hotspot password<span class="field"><input id="conn-hpass" name="hotspot_password" type="password" maxlength="63" autocomplete="new-password"></span></label>
+<label for="conn-host">MQTT server<span class="field"><input id="conn-host" name="mqtt_host" type="text" maxlength="64" autocomplete="off" placeholder="off"></span></label>
+<label for="conn-port">MQTT port<span class="field"><input id="conn-port" name="mqtt_port" type="number" min="1" max="65535" step="1" inputmode="numeric"></span></label>
+<label class="check" for="conn-tls"><input id="conn-tls" name="mqtt_tls" type="checkbox"> Encrypted connection (TLS)</label>
+<label for="conn-user">MQTT user<span class="field"><input id="conn-user" name="mqtt_user" type="text" maxlength="64" autocomplete="off"></span></label>
+<label for="conn-mpass">MQTT password<span class="field"><input id="conn-mpass" name="mqtt_password" type="password" maxlength="64" autocomplete="new-password"></span></label>
+<button id="conn-save" class="btn btn--primary" type="submit">Save and restart</button>
+</form>
+<p id="conn-message" class="message" role="status"></p>
+<p class="meta">Passwords are never shown; leave a password empty to keep it. Saving restarts the board. The hotspot and MQTT are off while their name or server is empty.</p>
+</section>
 <section class="card" aria-labelledby="clock-title">
 <h3 id="clock-title">Clock</h3>
 <dl class="card__figure"><dt>Board time, Europe/Tallinn</dt><dd id="settings-clock">--</dd></dl>
@@ -340,7 +414,7 @@ footer.container { padding-block: 0; }
 <dl class="card__figure"><dt id="soc-label">From resting voltage</dt><dd id="soc-value" class="figure-lg">--</dd></dl>
 <div class="storage-meter" aria-hidden="true"><span id="soc-bar"></span></div>
 <p id="soc-note">Loading</p>
-<p class="meta">Guide values for a flooded lead-acid battery at about 25 °C. AGM batteries and cold weather read differently.</p>
+<p class="meta">Guide values for an AGM battery at about 25 °C. Cold weather reads a little lower.</p>
 </section>
 <section class="card" aria-labelledby="drain-title">
 <h3 id="drain-title">Drain while parked</h3>
@@ -367,10 +441,42 @@ footer.container { padding-block: 0; }
 <figcaption id="starts-caption" class="meta">Each bar: voltage before the start down to the lowest while cranking · dashed: crank threshold and 9.6 V, below which a battery is weak</figcaption>
 </figure>
 <div class="log-scroll">
-<table class="table-num"><thead><tr><th scope="col">Date and time</th><th scope="col">Before</th><th scope="col">Lowest</th><th scope="col">Below threshold</th><th scope="col">After 3 s</th></tr></thead><tbody id="starts"></tbody></table>
+<table class="table-num"><thead><tr><th scope="col">Date and time</th><th scope="col">Before<span class="narrow-only">&nbsp;V</span></th><th scope="col">Lowest<span class="narrow-only">&nbsp;V</span></th><th scope="col">Below<span class="wide-only"> threshold</span><span class="narrow-only">&nbsp;s</span></th><th scope="col">After<span class="wide-only"> 6 s</span><span class="narrow-only">&nbsp;V</span></th></tr></thead><tbody id="starts"></tbody></table>
 <p id="starts-empty" class="meta">Loading starts…</p>
 </div>
 <p id="starts-error" class="message error" role="status"></p>
+</div>
+</section>
+<section class="logs" aria-labelledby="drives-title">
+<div class="logs__head">
+<div><h2 id="drives-title">Drives</h2><p id="drives-meta" class="meta">Each period with the engine running and the battery charging, newest first</p></div>
+<div class="downloads"><a class="btn" href="/trips.csv" download="trips.csv">Download drives CSV</a></div>
+</div>
+<div class="logs__body">
+<dl class="drive-stats">
+<div><dt>Drives in the last 7 days</dt><dd id="drives-count">--</dd></div>
+<div><dt>Time driven</dt><dd id="drives-time">--</dd></div>
+<div><dt>Short drives</dt><dd id="drives-short">--</dd></div>
+</dl>
+<p id="drives-note" role="status"></p>
+<div class="log-scroll">
+<table class="table-num"><thead><tr><th scope="col">Start</th><th scope="col">Duration</th><th scope="col">Highest<span class="narrow-only">&nbsp;V</span></th><th scope="col">Average<span class="narrow-only">&nbsp;V</span></th><th scope="col">Before<span class="narrow-only">&nbsp;V</span></th></tr></thead><tbody id="drives"></tbody></table>
+<p id="drives-empty" class="meta">Loading drives…</p>
+</div>
+<p id="drives-error" class="message error" role="status"></p>
+</div>
+</section>
+<section class="logs" aria-labelledby="parked-title">
+<div class="logs__head">
+<div><h2 id="parked-title">After parking</h2><p class="meta">Hourly average voltage since the engine stopped. A car that goes to sleep levels off within a few hours; one that stays awake keeps falling.</p></div>
+</div>
+<div class="logs__body">
+<figure class="chart-card">
+<canvas id="parked-canvas" role="img" aria-label="Hourly average voltage since the engine stopped"></canvas>
+<figcaption id="parked-caption" class="meta">Starts after the next drive</figcaption>
+</figure>
+<p id="parked-note" role="status"></p>
+<p id="parked-previous" class="meta"></p>
 </div>
 </section>
 <section class="logs" aria-labelledby="daily-title">
@@ -1046,12 +1152,14 @@ function renderHealth() {
   if (c.verdict) {
     const tone = c.verdict === 'ok' ? 'good' : 'bad';
     setText('charge-value', `${c.voltage_v.toFixed(2)} V`, tone);
+    const peak = c.peak_v !== null && c.peak_v !== undefined
+      ? `Highest ${c.now ? 'this' : 'on that'} drive ${c.peak_v.toFixed(2)} V. ` : '';
     byId('charge-label').textContent = c.now ? 'Engine running now'
       : c.since_s !== null ? `Last drive, ${duration(c.since_s)} ago` : 'Last drive';
-    setText('charge-note', {
-      ok: 'Normal charging voltage (13.4 to 14.8 V).',
-      low: 'Low. The alternator may not be charging fully, or many loads are on at idle.',
-      high: 'High. A regulator fault can overcharge and damage the battery.'
+    setText('charge-note', peak + {
+      ok: 'Normal charging voltage (highest reading 13.6 to 15.5 V; cold weather raises it).',
+      low: 'Low. The charging system never reached 13.6 V; it may not be charging fully.',
+      high: 'High. Above 15.5 V a regulator fault can overcharge and damage the battery.'
     }[c.verdict], c.verdict === 'ok' ? '' : 'bad');
   } else {
     setText('charge-value', '--');
@@ -1064,8 +1172,74 @@ function renderHealth() {
   } else {
     setText('ripple-note', 'Ripple is measured on the next drive, against the noise floor taken at rest (experimental).');
   }
+  // drives
+  const dr = h.drives;
+  byId('drives-count').textContent = dr.week.count;
+  byId('drives-time').textContent = minutesText(dr.week.minutes);
+  setText('drives-short', `${dr.week.short}`, dr.mostly_short ? 'caution' : '');
+  setText('drives-note', dr.driving_now ? `Driving now, ${minutesText(dr.current_min)} so far.`
+    : dr.mostly_short ? `Mostly short drives this week and none of 30 min or more. Drives under ${dr.short_min} min barely put back what the start took, so the battery is probably not getting fully recharged. A longer drive or a charger will help.`
+    : dr.week.count ? `Short means under ${dr.short_min} min. The longest this week was ${minutesText(dr.week.longest_min)}.`
+    : 'No drives in the last 7 days.', dr.mostly_short ? 'caution' : '');
+  // after parking
+  const p = h.parked;
+  const prev = p.previous;
+  if (dr.driving_now) {
+    setText('parked-note', 'Driving now. The check starts when the engine stops.');
+  } else if (p.verdict === 'awake') {
+    setText('parked-note', `Fell ${p.early_mv_h.toFixed(1)} mV/h 3 to 8 h after parking, above the ${p.awake_mv_h} mV/h a sleeping car shows. Something may have kept the car awake: a light, an accessory or a module that did not go to sleep. Cold nights also lower the voltage, so check the next parked period too.`, 'bad');
+  } else if (p.verdict === 'ok') {
+    setText('parked-note', `The car went to sleep normally${p.settled_h !== null ? `: the voltage levelled off about ${p.settled_h} h after parking` : ''}. It fell ${Math.max(0, p.early_mv_h).toFixed(1)} mV/h 3 to 8 h after parking.`, 'good');
+  } else if (p.since_s !== null) {
+    setText('parked-note', `Parked for ${duration(p.since_s)}. The check needs about 9 h of readings after parking.`);
+  } else {
+    setText('parked-note', 'Starts after the next drive.');
+  }
+  byId('parked-previous').textContent = prev.early_mv_h !== null
+    ? `Previous parked period: ${Math.max(0, prev.early_mv_h).toFixed(1)} mV/h 3 to 8 h after parking${prev.settled_h !== null ? `, levelled off after about ${prev.settled_h} h` : ''}.` : '';
   drawStarts();
   drawDaily();
+  drawParked();
+}
+function minutesText(minutes) {
+  if (minutes === null || minutes === undefined) return '--';
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')} min`;
+}
+function drawParked() {
+  const c = setupCanvas(byId('parked-canvas'));
+  if (!c) return;
+  const p = healthData.health && healthData.health.parked;
+  const points = p ? p.hours.map((v, h) => ({h, v})).filter(pt => pt.v !== null) : [];
+  if (points.length < 2) { emptyChart(c, p && p.since_s !== null ? 'The first hours after parking appear here' : 'Starts after the next drive'); return; }
+  const span = Math.max(12, p.hours.length);
+  const f = chartFrame(c, Math.min(...points.map(pt => pt.v)), Math.max(...points.map(pt => pt.v)), []);
+  const x = h => f.pad.l + (h + 0.5) / span * f.pw;
+  const ctx = c.ctx;
+  // the 3 to 8 h window the check uses
+  ctx.fillStyle = 'rgba(111, 179, 240, 0.08)';
+  ctx.fillRect(f.pad.l + 3 / span * f.pw, f.pad.t, 6 / span * f.pw, f.ph);
+  ctx.strokeStyle = chartColors.line;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  points.forEach((pt, i) => { if (i) ctx.lineTo(x(pt.h), f.y(pt.v)); else ctx.moveTo(x(pt.h), f.y(pt.v)); });
+  ctx.stroke();
+  ctx.fillStyle = chartColors.line;
+  points.forEach(pt => { ctx.beginPath(); ctx.arc(x(pt.h), f.y(pt.v), 2.5, 0, Math.PI * 2); ctx.fill(); });
+  if (p.settled_h !== null) {
+    ctx.strokeStyle = chartColors.cross;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x(p.settled_h), f.pad.t);
+    ctx.lineTo(x(p.settled_h), f.pad.t + f.ph);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  ctx.fillStyle = chartColors.label;
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'center';
+  const every = span > 24 ? 6 : span > 12 ? 3 : 2;
+  for (let h = 0; h <= span; h += every) ctx.fillText(`${h} h`, Math.min(Math.max(f.pad.l + h / span * f.pw, f.pad.l + 12), f.pad.l + f.pw - 12), f.pad.t + f.ph + 8);
+  byId('parked-caption').textContent = `Hourly averages since parking${p.since_s !== null ? ` ${duration(p.since_s)} ago` : ''} · shaded: 3 to 8 h, used for the check${p.settled_h !== null ? ' · dashed: voltage levelled off' : ''}`;
 }
 async function refreshHealth() {
   try {
@@ -1083,14 +1257,21 @@ async function refreshHealthLogs() {
     const fragment = document.createDocumentFragment();
     for (const start of healthData.starts.slice().reverse().slice(0, 20)) {
       const tr = document.createElement('tr');
-      const cells = [tallinn.format(start.date),
-        start.before === null ? '--' : `${start.before.toFixed(2)}\u00a0V`,
-        start.min === null ? 'not captured' : `${start.min.toFixed(2)}\u00a0V`,
-        start.below === null ? '--' : `${(start.below / 1000).toFixed(2)}\u00a0s`,
-        start.after === null ? '--' : `${start.after.toFixed(2)}\u00a0V`];
-      cells.forEach((text, i) => {
+      // [text, unit]: on narrow screens the unit moves to the column header
+      const cells = [[tallinn.format(start.date), ''],
+        start.before === null ? ['--', ''] : [start.before.toFixed(2), 'V'],
+        start.min === null ? ['not captured', ''] : [start.min.toFixed(2), 'V'],
+        start.below === null ? ['--', ''] : [(start.below / 1000).toFixed(2), 's'],
+        start.after === null ? ['--', ''] : [start.after.toFixed(2), 'V']];
+      cells.forEach(([text, unit], i) => {
         const td = document.createElement('td');
         td.textContent = text;
+        if (unit) {
+          const span = document.createElement('span');
+          span.className = 'wide-only';
+          span.textContent = `\u00a0${unit}`;
+          td.append(span);
+        }
         if (i === 2 && start.min === null) td.className = 'muted';
         if (i === 2 && start.min !== null && start.min < 9.6) td.className = 'bad';
         tr.append(td);
@@ -1105,6 +1286,46 @@ async function refreshHealthLogs() {
     byId('starts-error').textContent = '';
   } catch (error) {
     byId('starts-error').textContent = `Unable to load starts: ${error.message}`;
+  }
+  try {
+    const rows = parseCsv(await request('/api/trips'), 'timestamp_local,type,minutes,peak_v,avg_v,before_v');
+    const drives = rows.map(f => ({date: new Date(f[0]), charger: f[1] === 'charger', minutes: num(f[2]), peak: num(f[3]), avg: num(f[4]), before: num(f[5])}));
+    const shortMin = healthData.health ? healthData.health.drives.short_min : 10;
+    const fragment = document.createDocumentFragment();
+    for (const drive of drives.reverse().slice(0, 20)) {
+      const tr = document.createElement('tr');
+      const when = tallinn.format(drive.date);
+      const cells = [[when.slice(5, 16), ''],
+        [drive.charger ? `${minutesText(drive.minutes)}, charger` : minutesText(drive.minutes), ''],
+        drive.peak === null ? ['--', ''] : [drive.peak.toFixed(2), 'V'],
+        drive.avg === null ? ['--', ''] : [drive.avg.toFixed(2), 'V'],
+        drive.before === null ? ['--', ''] : [drive.before.toFixed(2), 'V']];
+      cells.forEach(([text, unit], i) => {
+        const td = document.createElement('td');
+        td.textContent = text;
+        if (unit) {
+          const span = document.createElement('span');
+          span.className = 'wide-only';
+          span.textContent = `\u00a0${unit}`;
+          td.append(span);
+        }
+        if (i === 0) {
+          const year = document.createElement('span');
+          year.className = 'wide-only';
+          year.textContent = when.slice(0, 5);  // the year is dropped on narrow screens
+          td.prepend(year);
+        }
+        if (i === 1 && !drive.charger && drive.minutes < shortMin) td.className = 'caution';
+        tr.append(td);
+      });
+      fragment.append(tr);
+    }
+    byId('drives').replaceChildren(fragment);
+    byId('drives-empty').hidden = drives.length > 0;
+    byId('drives-empty').textContent = 'No drives recorded yet.';
+    byId('drives-error').textContent = '';
+  } catch (error) {
+    byId('drives-error').textContent = `Unable to load drives: ${error.message}`;
   }
   try {
     const rows = parseCsv(await request('/api/daily'), 'date,min_v,max_v,avg_v,rested_min_v,readings,starts');
@@ -1176,9 +1397,205 @@ function drawDaily() {
   const full = healthData.daily.length;
   byId('daily-caption').textContent = `${full} full ${full === 1 ? 'day' : 'days'}${t && t.readings ? ' plus today' : ''} · band: lowest to highest · line: daily average · dashed: 12.0 V flat, 12.6 V full, 14.4 V charging`;
 }
-window.addEventListener('resize', () => { if (view === 'health') { drawStarts(); drawDaily(); } });
+window.addEventListener('resize', () => { if (view === 'health') { drawStarts(); drawDaily(); drawParked(); } });
 
 // ---- settings forms ----
+const MQTT_ERRORS = {
+  '-4': 'The server did not answer in time.',
+  '-3': 'The connection dropped.',
+  '-2': 'Cannot reach the server (internet, address or TLS).',
+  '-1': 'Disconnected.',
+  '1': 'The server refused the protocol version.',
+  '2': 'The server refused the client ID.',
+  '3': 'The server is unavailable.',
+  '4': 'Wrong user name or password.',
+  '5': 'Not authorised.'
+};
+const HOTSPOT_STATES = {
+  connected: ['Connected', 'good'],
+  joining: ['Joining', 'caution'],
+  not_found: ['Not found', 'bad'],
+  rejected: ['Refused', 'bad'],
+  lost: ['Connection lost', 'bad'],
+  waiting: ['Not connected', 'caution']
+};
+function netRow(prefix, name, state, tone, detail) {
+  byId(`net-${prefix}-name`).textContent = name;
+  setText(`net-${prefix}-state`, state, tone);
+  byId(`net-${prefix}-detail`).textContent = detail;
+}
+async function refreshNetwork() {
+  try {
+    const n = JSON.parse(await request('/api/network'));
+    const clients = n.ap.clients;
+    netRow('ap', n.ap.name, 'On', 'good', `${n.ap.address} · ${clients} ${clients === 1 ? 'device' : 'devices'} connected`);
+    const h = n.hotspot;
+    if (!h.configured) {
+      netRow('hotspot', 'Not set up', 'Off', '', 'Set HOTSPOT_SSID and HOTSPOT_PASSWORD to send data to Home Assistant.');
+    } else {
+      const [label, tone] = HOTSPOT_STATES[h.state] || ['Unknown', 'caution'];
+      const parts = [];
+      if (h.state === 'connected') parts.push(h.address, `signal ${h.rssi} dBm`, `connected ${duration(h.connected_s)}`);
+      if (h.state === 'not_found') parts.push('Is the phone hotspot on and in range?');
+      if (h.state === 'rejected') parts.push('Check the hotspot password.');
+      if (h.retry_s !== null) parts.push(`next try in ${duration(h.retry_s)}`);
+      if (h.clock_synced_s !== null) parts.push(`clock set from the internet ${duration(h.clock_synced_s)} ago`);
+      netRow('hotspot', h.name, label, tone, parts.join(' · '));
+    }
+    const m = n.mqtt;
+    const sent = m.published_s === null ? 'Nothing sent yet.' : `Last sent ${duration(m.published_s)} ago.`;
+    if (!m.configured) {
+      netRow('mqtt', m.host || 'Not set up', 'Off', '', m.host ? 'Needs the phone hotspot.' : 'Set MQTT_HOST to send data to Home Assistant.');
+    } else if (m.connected) {
+      netRow('mqtt', `${m.host}:${m.port}`, 'Connected', 'good', `${m.tls ? 'TLS' : 'Unencrypted'} · connected ${duration(m.connected_s)} · ${sent}`);
+    } else if (h.state !== 'connected') {
+      netRow('mqtt', `${m.host}:${m.port}`, 'Waiting', 'caution', `Connects once the hotspot is up. ${sent}`);
+    } else if (!m.tried) {
+      netRow('mqtt', `${m.host}:${m.port}`, 'Connecting', 'caution', sent);
+    } else {
+      netRow('mqtt', `${m.host}:${m.port}`, 'Failing', 'bad', `${MQTT_ERRORS[m.error] || `Error ${m.error}.`} Retrying every 10 s.`);
+    }
+    byId('net-message').textContent = '';
+  } catch (error) {
+    byId('net-message').className = 'message error';
+    byId('net-message').textContent = `Unable to read network status: ${error.message}`;
+  }
+}
+// ---- firmware and connections ----
+function postFields(path, fields, timeout = 10000) {
+  return request(path, {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: new URLSearchParams(fields), timeout});
+}
+function showMessage(id, text, kind = '') {
+  byId(id).className = kind ? `message ${kind}` : 'message';
+  byId(id).textContent = text;
+}
+let firmware = null;
+async function refreshFirmware() {
+  let u;
+  try {
+    u = JSON.parse(await request('/api/update'));
+  } catch (error) {
+    if (firmware && ['checking', 'installing', 'restarting'].includes(firmware.status)) {
+      setText('fw-status', firmware.status === 'checking' ? 'Checking GitHub…' : 'Installing; the board is busy and restarts when done. Reconnect to its Wi-Fi if the page stops updating.', 'caution');
+    }
+    return;
+  }
+  firmware = u;
+  byId('fw-version').textContent = u.version;
+  byId('fw-auto').checked = u.auto;
+  byId('fw-auto').disabled = !u.release_build;
+  const checked = u.checked_s === null ? '' : ` Checked ${duration(u.checked_s)} ago.`;
+  const texts = {
+    checking: ['Checking GitHub for a new release…', 'caution'],
+    installing: [`Downloading and installing ${u.latest}. The board restarts when done, in about a minute.`, 'caution'],
+    restarting: ['Restarting into the new firmware…', 'caution'],
+    failed: [u.message, 'bad'],
+    available: [`Version ${u.latest} is available.${u.auto && u.release_build ? ' It installs automatically while the car is parked.' : ''}${checked}`, 'caution'],
+    up_to_date: [`Up to date: ${u.latest} is the latest release.${checked}`, 'good'],
+    idle: [u.online ? 'Not checked yet.' : 'Checking needs the phone hotspot for internet.', '']
+  };
+  const [text, tone] = texts[u.status] || texts.idle;
+  setText('fw-status', u.release_build ? text
+    : `${text} This is a development build, so it does not update itself. Install a release to start automatic updates.`, tone);
+  const installable = u.latest && (u.newer || (!u.release_build && u.latest !== u.version));
+  byId('fw-install').hidden = !installable || ['installing', 'restarting'].includes(u.status);
+  byId('fw-install').textContent = `Install ${u.latest}`;
+  byId('fw-source').textContent = `Releases from github.com/${u.repo}. Checked every 6 h while the phone hotspot is connected.`;
+}
+byId('fw-check').addEventListener('click', async () => {
+  showMessage('fw-message', 'Checking…');
+  try {
+    await postFields('/api/update', {action: 'check'});
+    showMessage('fw-message', '');
+  } catch (error) {
+    showMessage('fw-message', error.message, 'error');
+  }
+  setTimeout(refreshFirmware, 1500);
+});
+byId('fw-install').addEventListener('click', async () => {
+  if (!confirm(`Install ${firmware.latest}? The board downloads it, restarts and is offline for about a minute.`)) return;
+  showMessage('fw-message', 'Starting the install…');
+  try {
+    await postFields('/api/update', {action: 'install'});
+    showMessage('fw-message', 'Installing. The board restarts when done; reconnect to its Wi-Fi if the page stops updating.', 'success');
+  } catch (error) {
+    showMessage('fw-message', error.message, 'error');
+  }
+  setTimeout(refreshFirmware, 1500);
+});
+byId('fw-auto').addEventListener('change', async event => {
+  try {
+    await postFields('/api/update', {action: 'auto', value: event.target.checked ? '1' : '0'});
+    showMessage('fw-message', event.target.checked ? 'New releases install automatically.' : 'Automatic updates are off.', 'success');
+  } catch (error) {
+    event.target.checked = !event.target.checked;
+    showMessage('fw-message', `Not saved: ${error.message}`, 'error');
+  }
+});
+byId('fw-upload-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const file = byId('fw-file').files[0];
+  if (!file) { showMessage('fw-upload-message', 'Choose firmware.bin first.', 'error'); return; }
+  if (!confirm(`Install ${file.name}? The board restarts afterwards.`)) return;
+  const button = byId('fw-upload');
+  button.disabled = true;
+  showMessage('fw-upload-message', 'Uploading and installing; this takes about 30 s…');
+  try {
+    const data = new FormData();
+    data.append('firmware', file, file.name);
+    const text = await request('/api/firmware', {method: 'POST', body: data, timeout: 180000});
+    showMessage('fw-upload-message', text, 'success');
+  } catch (error) {
+    showMessage('fw-upload-message', error.message, 'error');
+  } finally {
+    button.disabled = false;
+  }
+});
+async function loadConnections() {
+  try {
+    const c = JSON.parse(await request('/api/connections'));
+    const form = byId('conn-form');
+    form.hotspot_ssid.value = c.hotspot_ssid;
+    form.hotspot_password.value = '';
+    form.hotspot_password.placeholder = c.hotspot_password_set ? 'saved' : 'none';
+    form.mqtt_host.value = c.mqtt_host;
+    form.mqtt_port.value = c.mqtt_port;
+    form.mqtt_tls.checked = c.mqtt_tls;
+    form.mqtt_user.value = c.mqtt_user;
+    form.mqtt_password.value = '';
+    form.mqtt_password.placeholder = c.mqtt_password_set ? 'saved' : 'none';
+    form.ap_password.value = '';
+    byId('conn-warning').textContent = c.ap_password_default
+      ? `The ${c.ap_name} Wi-Fi uses the default password from the instructions. Set your own so nobody nearby can change the board.` : '';
+  } catch (error) {
+    showMessage('conn-message', `Unable to load connections: ${error.message}`, 'error');
+  }
+}
+byId('conn-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.target;
+  const fields = {hotspot_ssid: form.hotspot_ssid.value.trim(), mqtt_host: form.mqtt_host.value.trim(),
+    mqtt_port: form.mqtt_port.value, mqtt_tls: form.mqtt_tls.checked ? '1' : '0', mqtt_user: form.mqtt_user.value.trim()};
+  for (const name of ['ap_password', 'hotspot_password', 'mqtt_password']) {
+    if (form[name].value) fields[name] = form[name].value;
+  }
+  if (fields.ap_password && fields.ap_password.length < 8) {
+    showMessage('conn-message', 'The board Wi-Fi password needs at least 8 characters.', 'error');
+    return;
+  }
+  if (!confirm(fields.ap_password ? 'Save and restart? Reconnect to the board Wi-Fi with the new password.' : 'Save and restart the board?')) return;
+  const button = byId('conn-save');
+  button.disabled = true;
+  showMessage('conn-message', 'Saving…');
+  try {
+    showMessage('conn-message', await postFields('/api/connections', fields), 'success');
+  } catch (error) {
+    showMessage('conn-message', `Not saved: ${error.message}`, 'error');
+  } finally {
+    button.disabled = false;
+  }
+});
 async function loadSettings() {
   try {
     const cfg = JSON.parse(await request('/api/settings'));
@@ -1254,7 +1671,7 @@ function showView() {
   if (view === 'live' && !document.hidden) startLive(); else stopLive();
   if (view === 'overview') refreshLogs();
   if (view === 'health') { refreshHealth(); refreshHealthLogs(); }
-  if (view === 'settings') loadSettings();
+  if (view === 'settings') { loadSettings(); refreshNetwork(); refreshFirmware(); loadConnections(); }
 }
 window.addEventListener('hashchange', showView);
 document.addEventListener('visibilitychange', () => {
@@ -1266,6 +1683,7 @@ setInterval(refreshStatus, 2000);
 setInterval(() => { if (view === 'overview') refreshLogs(); }, 10000);
 setInterval(() => { if (view === 'health') refreshHealth(); }, 10000);
 setInterval(() => { if (view === 'health') refreshHealthLogs(); }, 60000);
+setInterval(() => { if (view === 'settings') { refreshNetwork(); refreshFirmware(); } }, 5000);
 </script>
 </body>
 </html>)HTML";

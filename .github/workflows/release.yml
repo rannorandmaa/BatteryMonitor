@@ -1,0 +1,68 @@
+name: Release firmware
+
+# Push a version tag to publish a release, e.g.:
+#   git tag v1.1.0 && git push origin v1.1.0
+# Boards with automatic updates on install its firmware.bin within about 6 hours.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      # Only plain versions (v1.2.3) are installed by boards; anything else is a pre-release.
+      - name: Check the tag
+        id: tag
+        run: |
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The version and repository are compiled in; no passwords are (there is no wifi_secrets.h).
+      - name: Build
+        env:
+          PLATFORMIO_BUILD_FLAGS: >-
+            -DFIRMWARE_VERSION=\"${{ github.ref_name }}\"
+            -DGITHUB_REPO=\"${{ github.repository }}\"
+        run: |
+          pio run -e esp32-c3-devkitm-1
+          mkdir -p dist
+          cp .pio/build/esp32-c3-devkitm-1/firmware.bin dist/firmware.bin
+          # A complete image for flashing a new board over USB at address 0x0.
+          pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32c3 merge_bin -o dist/firmware-full.bin \
+            --flash_mode keep --flash_freq keep --flash_size keep \
+            0x0 .pio/build/esp32-c3-devkitm-1/bootloader.bin \
+            0x8000 .pio/build/esp32-c3-devkitm-1/partitions.bin \
+            0xe000 "$(ls ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin)" \
+            0x10000 dist/firmware.bin
+          (cd dist && sha256sum firmware.bin firmware-full.bin > SHA256SUMS.txt)
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/firmware.bin dist/firmware-full.bin dist/SHA256SUMS.txt \
+            --title "$GITHUB_REF_NAME" --generate-notes \
+            $([ "${{ steps.tag.outputs.prerelease }}" = "true" ] && echo --prerelease)

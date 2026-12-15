@@ -2,6 +2,7 @@ name: Build firmware
 
 on:
   push:
+    branches: ["**"]
   pull_request:
 
 jobs:
@@ -24,9 +25,6 @@ jobs:
       - name: Install PlatformIO
         run: pip install --upgrade platformio
 
-      # The real password is never committed. CI builds with a placeholder.
-      - name: Create placeholder Wi-Fi secrets
-        run: sed 's/AP_PASSWORD\[\] = ""/AP_PASSWORD[] = "ci-placeholder"/' include/wifi_secrets.example.h > include/wifi_secrets.h
-
+      # No wifi_secrets.h here: network settings are set on the board, not in the build.
       - name: Build both environments
         run: pio run -e esp32-c3-devkitm-1 -e esp32-c3-nosleep

@@ -2,11 +2,26 @@
 #include <LittleFS.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <Update.h>
+#include <PubSubClient.h>
 #include "web_ui.h"
+#include "github_roots.h"
+// Optional: first-boot defaults for the network settings, which then live in NVS and are
+// changed in Settings. Release builds have none, so their binaries carry no passwords.
+#define DEFAULT_AP_PASSWORD "batterymonitor"
+#if __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"
+#define SEED_AP_PASSWORD AP_PASSWORD
+#else
+#define SEED_AP_PASSWORD DEFAULT_AP_PASSWORD
+#endif
 #include <driver/gpio.h>
 #include <esp_littlefs.h>
 #include <esp_sleep.h>
+#include <esp_sntp.h>
 #include <freertos/queue.h>
 #include <nvs.h>
 #include <sys/stat.h>
@@ -28,6 +43,41 @@
 #define ENABLE_DEEP_SLEEP 1
 #endif
 
+// Release version and update source. CI sets FIRMWARE_VERSION from the release tag;
+// local builds are "dev" and never update themselves.
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "dev"
+#endif
+#ifndef GITHUB_REPO
+#define GITHUB_REPO "rannorandmaa/BatteryMonitor"
+#endif
+
+// First-boot defaults for the phone hotspot and MQTT broker (see wifi_secrets.example.h).
+#ifndef HOTSPOT_SSID
+#define HOTSPOT_SSID ""
+#endif
+#ifndef HOTSPOT_PASSWORD
+#define HOTSPOT_PASSWORD ""
+#endif
+#ifndef MQTT_HOST
+#define MQTT_HOST ""
+#endif
+#ifndef MQTT_PORT
+#define MQTT_PORT 1883
+#endif
+#ifndef MQTT_USER
+#define MQTT_USER ""
+#endif
+#ifndef MQTT_PASSWORD
+#define MQTT_PASSWORD ""
+#endif
+#ifndef MQTT_TLS
+#define MQTT_TLS 0
+#endif
+#ifndef MQTT_BASE_TOPIC
+#define MQTT_BASE_TOPIC "car_battery"
+#endif
+
 namespace {
 constexpr bool DEEP_SLEEP_ENABLED = ENABLE_DEEP_SLEEP != 0;
 constexpr uint8_t BATTERY_PIN = 0;
@@ -47,13 +97,17 @@ constexpr uint32_t LIVE_TIMEOUT_MS = 5000;              // live ends 5 s after t
 constexpr uint32_t CLOCK_CHECKPOINT_INTERVAL_MS = 60000;
 constexpr time_t MIN_TIMESTAMP = 1704067200; // 2024-01-01 UTC
 // Battery health.
+// Charging limits tuned for a 2016 Audi SQ7 TDI with a 12 V AGM battery. Its energy management
+// raises the voltage in the cold (about 15.1 V logged in December) and can drop it to about
+// 13 V once the battery is full, so the verdict uses the highest reading of each drive.
 constexpr float CHARGING_VOLTAGE = 13.2f;      // at or above: engine running or charger on
-constexpr float CHARGING_LOW_VOLTAGE = 13.4f;  // charging below this: undercharging
-constexpr float CHARGING_HIGH_VOLTAGE = 14.8f; // charging above this: overcharging
+constexpr float CHARGING_LOW_VOLTAGE = 13.6f;  // drive peak below this: undercharging
+constexpr float CHARGING_HIGH_VOLTAGE = 15.5f; // drive peak above this: overcharging
 constexpr time_t REST_SECONDS = 2 * 3600;      // after charging, voltage settles for ~2 h
 constexpr uint32_t CRANK_MARGIN_MV = 300;      // a dip must start this far above the threshold
 constexpr uint32_t CRANK_END_MS = 300;         // dip over after this long above the threshold
-constexpr uint32_t CRANK_AFTER_MS = 3000;      // "after" voltage measured this long after the dip
+constexpr uint32_t CRANK_AFTER_MS = 6000;      // "after" voltage measured this long after the dip;
+                                               // the SQ7 starts charging about 4 s after the crank
 constexpr uint32_t CRANK_MAX_MS = 15000;       // longer dips are a flat battery, not a crank
 constexpr uint32_t CAPTURED_START_WINDOW_MS = 120000;
 constexpr float DRAIN_MIN_HOURS = 6.0f;
@@ -71,12 +125,13 @@ constexpr char STARTS_HEADER[] = "timestamp_local,type,before_v,min_v,below_ms,a
 constexpr char DAILY_PATH[] = "/daily.csv";
 constexpr char DAILY_VFS_PATH[] = "/littlefs/daily.csv";
 constexpr char DAILY_HEADER[] = "date,min_v,max_v,avg_v,rested_min_v,readings,starts\n";
+constexpr char TRIPS_PATH[] = "/trips.csv";
+constexpr char TRIPS_VFS_PATH[] = "/littlefs/trips.csv";
+constexpr char TRIPS_HEADER[] = "timestamp_local,type,minutes,peak_v,avg_v,before_v\n";
 constexpr char UTC_BACKUP_VFS_PATH[] = "/littlefs/voltages-utc.csv";
 constexpr char AP_NAME[] = "CarBatteryMonitor";
 constexpr char TIMEZONE_NAME[] = "Europe/Tallinn";
 constexpr char TIMEZONE_RULES[] = "EET-2EEST,M3.5.0/3,M10.5.0/4";
-static_assert(sizeof(AP_PASSWORD) - 1 >= 8 && sizeof(AP_PASSWORD) - 1 <= 63,
-              "Wi-Fi password must contain 8-63 characters.");
 
 // ---- settings (NVS key "cfg") ----
 struct Config {
@@ -117,7 +172,7 @@ struct HealthState {
   float drainLastT;
   float previousDrain;              // V/day of the previous parked period, NAN if none
   // charging system
-  float chargeVoltage;              // latest charging reading, NAN if none
+  float chargeVoltage;              // highest charging reading of the current or last drive, NAN if none
   float rippleMv;                   // 5 ms peak-to-peak while charging, NAN if none
   float noiseMv;                    // 5 ms peak-to-peak at rest (ADC noise floor), NAN if none
   // today
@@ -129,6 +184,38 @@ struct HealthState {
 };
 constexpr uint32_t HEALTH_MAGIC = 0x4EA17002;
 RTC_DATA_ATTR HealthState health = {};
+
+// ---- drives and the parked period (RTC memory; NVS key "trips") ----
+constexpr uint32_t TRIPS_MAGIC = 0x7219A001;
+constexpr int TRIP_HISTORY = 32;                 // recent drives kept for the weekly summary
+constexpr int PARK_HOURS = 48;                   // hourly profile after parking
+constexpr time_t TRIP_END_S = 300;               // not charging this long: the drive is over
+                                                 // (start-stop pauses are shorter)
+constexpr time_t TRIP_HOLD_MAX_S = 3 * 3600;     // stay awake through drives up to this long
+constexpr time_t CHARGER_S = 4 * 3600;           // charging longer: a battery charger, not a drive
+constexpr uint32_t SHORT_TRIP_MIN = 10;          // drives under this barely recharge the start
+constexpr float PARK_AWAKE_MV_H = 8.0f;          // falling faster 3-8 h after parking: car not asleep
+constexpr float PARK_SETTLED_MV_H = 3.0f;        // hourly fall below this: voltage has levelled off
+struct TripRecord {
+  int64_t start;
+  uint16_t minutes;
+  bool charger;
+};
+struct TripState {
+  uint32_t magic;
+  bool open;                        // a drive is in progress
+  int64_t start, lastCharge;
+  float peak, before;
+  double sum;
+  uint32_t count;
+  TripRecord recent[TRIP_HISTORY];  // ring buffer
+  uint8_t recentCount, recentNext;
+  int64_t parkStart;                // when the last drive ended; 0 = none
+  float hourSum[PARK_HOURS];
+  uint16_t hourCount[PARK_HOURS];
+  float prevSettledH, prevEarlyMvH; // the previous parked period, NAN if unknown
+};
+RTC_DATA_ATTR TripState trips = {};
 RTC_DATA_ATTR bool clockWasSet = false;
 
 bool filesystemReady = false;
@@ -175,6 +262,7 @@ LiveBucket liveBuckets[LIVE_BUCKET_COUNT];
 std::atomic<uint32_t> liveSeq{0};        // total buckets written
 std::atomic<uint32_t> liveSampleRate{0}; // ADC readings per second
 std::atomic<uint32_t> ripplePpMv{0};     // average 5 ms peak-to-peak over the last second
+std::atomic<bool> crankBusy{false};      // a dip is being measured; its event is not queued yet
 volatile uint32_t liveLastRequestMs = 0;
 volatile bool liveRequested = false;
 TaskHandle_t samplerTask = nullptr;
@@ -203,6 +291,7 @@ class CrankDetector {
       case Phase::Idle:
         if (baselineValid_ && bucket.minMv < threshold && baseline_ > threshold + CRANK_MARGIN_MV) {
           phase_ = Phase::Dip;
+          crankBusy.store(true);
           startSeq_ = lastBelowSeq_ = seq;
           beforeMv_ = static_cast<uint16_t>(baseline_);
           minMv_ = bucket.minMv;
@@ -251,6 +340,7 @@ class CrankDetector {
   }
   void reset() {
     phase_ = Phase::Idle;
+    crankBusy.store(false);
     baselineValid_ = false;
   }
 
@@ -354,6 +444,75 @@ bool saveConfig() {
   }
   return true;
 }
+
+// ---- network settings (NVS key "net"), edited in Settings ----
+struct NetConfig {
+  uint32_t magic;
+  char apPassword[64];
+  char hotspotSsid[33];
+  char hotspotPassword[64];
+  char mqttHost[65];
+  uint16_t mqttPort;
+  bool mqttTls;
+  char mqttUser[65];
+  char mqttPassword[65];
+  bool autoUpdate;
+};
+constexpr uint32_t NET_MAGIC = 0x4EE70001;
+NetConfig net = {};
+
+void copyText(char *target, size_t capacity, const char *source) {
+  strncpy(target, source, capacity - 1);
+  target[capacity - 1] = '\0';
+}
+
+bool validApPassword(const char *text) {
+  const size_t length = strlen(text);
+  return length >= 8 && length <= 63;
+}
+
+bool saveNetConfig() {
+  esp_err_t result = nvs_set_blob(store, "net", &net, sizeof(net));
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  if (result != ESP_OK) {
+    Serial.printf("ERROR: Cannot save network settings (%d).\n", result);
+    return false;
+  }
+  return true;
+}
+
+void loadNetConfig() {
+  NetConfig stored{};
+  size_t length = sizeof(stored);
+  if (storeReady && nvs_get_blob(store, "net", &stored, &length) == ESP_OK &&
+      length == sizeof(stored) && stored.magic == NET_MAGIC) {
+    net = stored;
+  } else {
+    // First boot with this firmware: start from the build's defaults and keep them.
+    net = {};
+    net.magic = NET_MAGIC;
+    copyText(net.apPassword, sizeof(net.apPassword), SEED_AP_PASSWORD);
+    copyText(net.hotspotSsid, sizeof(net.hotspotSsid), HOTSPOT_SSID);
+    copyText(net.hotspotPassword, sizeof(net.hotspotPassword), HOTSPOT_PASSWORD);
+    copyText(net.mqttHost, sizeof(net.mqttHost), MQTT_HOST);
+    net.mqttPort = MQTT_PORT;
+    net.mqttTls = MQTT_TLS != 0;
+    copyText(net.mqttUser, sizeof(net.mqttUser), MQTT_USER);
+    copyText(net.mqttPassword, sizeof(net.mqttPassword), MQTT_PASSWORD);
+    net.autoUpdate = true;
+    if (storeReady && saveNetConfig()) {
+      Serial.println("Network settings saved from the build defaults.");
+    }
+  }
+  if (!validApPassword(net.apPassword)) {
+    copyText(net.apPassword, sizeof(net.apPassword), DEFAULT_AP_PASSWORD);
+  }
+}
+
+bool hotspotEnabled() { return net.hotspotSsid[0] != '\0'; }
+bool mqttEnabled() { return hotspotEnabled() && net.mqttHost[0] != '\0'; }
 
 void loadConfig() {
   Config stored{};
@@ -742,11 +901,11 @@ bool isRested(time_t now) {
          (health.lastChargeEpoch == 0 || now - health.lastChargeEpoch >= REST_SECONDS);
 }
 
-// Resting voltage to charge, 12 V flooded lead-acid at about 25 °C.
+// Resting voltage to charge, 12 V AGM at about 25 °C.
 float stateOfCharge(float voltage) {
-  static const float table[][2] = {{11.31f, 0}, {11.51f, 10}, {11.66f, 20}, {11.81f, 30},
-                                   {11.96f, 40}, {12.10f, 50}, {12.24f, 60}, {12.37f, 70},
-                                   {12.50f, 80}, {12.62f, 90}, {12.73f, 100}};
+  static const float table[][2] = {{11.80f, 0}, {11.95f, 10}, {12.05f, 20}, {12.15f, 30},
+                                   {12.25f, 40}, {12.35f, 50}, {12.45f, 60}, {12.55f, 70},
+                                   {12.65f, 80}, {12.75f, 90}, {12.85f, 100}};
   constexpr size_t count = sizeof(table) / sizeof(table[0]);
   if (voltage <= table[0][0]) {
     return 0;
@@ -818,6 +977,8 @@ void rollDay(time_t now) {
   resetDay(key);
 }
 
+void recordLastStart(time_t when, float before, float min, float after);
+
 void logStart(time_t when, const char *type, float before, float min, uint32_t belowMs, float after) {
   char timestamp[32];
   if (!formatCsvTimestamp(when, timestamp, sizeof(timestamp))) {
@@ -842,6 +1003,7 @@ void logStart(time_t when, const char *type, float before, float min, uint32_t b
   }
   rollDay(when);
   ++health.dayStarts;
+  recordLastStart(when, before, min, after);
 }
 
 void serviceCrankEvents() {
@@ -859,6 +1021,8 @@ void serviceCrankEvents() {
   }
 }
 
+void updateTrips(time_t now, float voltage, bool charging);
+
 // Called with every logged reading.
 void updateHealth(float voltage) {
   const time_t now = time(nullptr);
@@ -868,7 +1032,9 @@ void updateHealth(float voltage) {
   if (charging) {
     if (!health.charging) {
       // Charging began. If the dip wasn't captured, the start happened while asleep.
-      const bool captured = capturedStartSeen && millis() - lastCapturedStartMs < CAPTURED_START_WINDOW_MS;
+      // A dip still being measured will be logged as captured once its "after" reading is in.
+      const bool captured = crankBusy.load() ||
+                            (capturedStartSeen && millis() - lastCapturedStartMs < CAPTURED_START_WINDOW_MS);
       if (!captured && filesystemReady) {
         logStart(now, "inferred", health.lastRestVoltage, NAN, 0, voltage);
       }
@@ -877,14 +1043,17 @@ void updateHealth(float voltage) {
         health.previousDrain = rate;
       }
       resetDrain();
+      health.chargeVoltage = voltage;
     }
     health.lastChargeEpoch = now;
-    health.chargeVoltage = voltage;
+    if (std::isnan(health.chargeVoltage) || voltage > health.chargeVoltage) {
+      health.chargeVoltage = voltage;
+    }
     if (ripple > 0) {
       health.rippleMv = ripple;
     }
-  } else {
-    health.lastRestVoltage = voltage;
+  } else if (!crankBusy.load()) {
+    health.lastRestVoltage = voltage;  // not a reading taken mid-crank
   }
   const bool stateChanged = charging != health.charging;
   health.charging = charging;
@@ -923,25 +1092,32 @@ void updateHealth(float voltage) {
   if (stateChanged) {
     saveHealth();
   }
+  updateTrips(now, voltage, charging);
+}
+
+const char *batteryState(time_t now) {
+  if (!voltageChecked || !voltagePresent) {
+    return "unknown";
+  }
+  if (lastVoltage >= CHARGING_VOLTAGE) {
+    return "charging";
+  }
+  if (clockReady() && health.lastChargeEpoch != 0 && now - health.lastChargeEpoch < REST_SECONDS) {
+    return "settling";
+  }
+  return "rested";
 }
 
 // Shared by /api/status and /api/health.
 void appendBatteryJson(String &body) {
   const time_t now = time(nullptr);
-  const char *state = "unknown";
+  const char *state = batteryState(now);
   String soc = "null";
   String restRemaining = "null";
-  if (voltageChecked && voltagePresent) {
-    if (lastVoltage >= CHARGING_VOLTAGE) {
-      state = "charging";
-    } else if (clockReady() && health.lastChargeEpoch != 0 &&
-               now - health.lastChargeEpoch < REST_SECONDS) {
-      state = "settling";
-      restRemaining = String(static_cast<long>(health.lastChargeEpoch + REST_SECONDS - now));
-    } else {
-      state = "rested";
-      soc = String(stateOfCharge(lastVoltage), 0);
-    }
+  if (strcmp(state, "settling") == 0) {
+    restRemaining = String(static_cast<long>(health.lastChargeEpoch + REST_SECONDS - now));
+  } else if (strcmp(state, "rested") == 0) {
+    soc = String(stateOfCharge(lastVoltage), 0);
   }
   body += "\"battery\":{\"state\":\"";
   body += state;
@@ -958,6 +1134,787 @@ void appendBatteryJson(String &body) {
   body += '}';
 }
 
+// ---- phone hotspot, clock sync and MQTT for Home Assistant ----
+void appendTripsMqtt(String &body, time_t now);  // defined with the drives
+constexpr uint32_t HOTSPOT_TRY_MS = 20000;     // give up joining after this long...
+constexpr uint32_t HOTSPOT_RETRY_MS = 120000;  // ...and try again this much later
+constexpr uint32_t MQTT_RETRY_MS = 10000;
+constexpr char DISCOVERY_PREFIX[] = "homeassistant";
+
+WiFiClient mqttPlain;
+WiFiClientSecure mqttSecure;
+PubSubClient mqtt;
+char deviceId[24] = "";
+char stateTopic[64] = "";
+char statusTopic[64] = "";
+bool hotspotTrying = false;
+uint32_t hotspotAttemptMs = 0;
+bool ntpStarted = false;
+std::atomic<bool> ntpSynced{false};
+uint32_t mqttAttemptMs = 0;
+bool mqttFirstAttempt = true;
+// for the Settings tab
+wl_status_t hotspotFailure = WL_IDLE_STATUS;  // why the last join attempt failed
+uint32_t hotspotConnectedMs = 0;
+time_t ntpLastSync = 0;
+uint32_t mqttConnectedMs = 0;
+uint32_t mqttLastPublishMs = 0;
+bool mqttEverPublished = false;
+
+void onNtpSync(struct timeval *) {
+  ntpSynced.store(true);
+}
+
+void startHotspot() {
+  if (!hotspotEnabled()) {
+    return;
+  }
+  WiFi.setAutoReconnect(false);  // reconnect scans would disturb the board's own access point
+  WiFi.begin(net.hotspotSsid, net.hotspotPassword[0] ? net.hotspotPassword : nullptr);
+  hotspotTrying = true;
+  hotspotAttemptMs = millis();
+  Serial.printf("Joining phone hotspot %s.\n", net.hotspotSsid);
+}
+
+void serviceHotspot() {
+  if (!hotspotEnabled() || !wifiReady) {
+    return;
+  }
+  const uint32_t now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (hotspotTrying) {
+      hotspotTrying = false;
+      hotspotFailure = WL_IDLE_STATUS;
+      hotspotConnectedMs = now;
+      Serial.printf("Hotspot connected, IP %s.\n", WiFi.localIP().toString().c_str());
+    }
+    if (!ntpStarted) {
+      ntpStarted = true;
+      sntp_set_time_sync_notification_cb(onNtpSync);
+      configTzTime(TIMEZONE_RULES, "pool.ntp.org", "time.google.com");
+    }
+    return;
+  }
+  if (!hotspotTrying && hotspotConnectedMs != 0 && hotspotFailure == WL_IDLE_STATUS) {
+    hotspotFailure = WL_CONNECTION_LOST;  // was connected and dropped: rejoin right away
+    hotspotAttemptMs = now - HOTSPOT_RETRY_MS;
+    Serial.println("Hotspot connection lost.");
+  }
+  if (hotspotTrying && now - hotspotAttemptMs >= HOTSPOT_TRY_MS) {
+    hotspotTrying = false;
+    hotspotFailure = WiFi.status();
+    WiFi.disconnect(false);
+    Serial.println("Hotspot not found; retrying later.");
+  } else if (!hotspotTrying && now - hotspotAttemptMs >= HOTSPOT_RETRY_MS && !liveActive()) {
+    startHotspot();
+  }
+}
+
+// Called from the loop: the SNTP callback only raises a flag.
+void serviceNtp() {
+  if (!ntpSynced.exchange(false) || time(nullptr) < MIN_TIMESTAMP) {
+    return;
+  }
+  const bool firstTime = !clockReady();
+  clockWasSet = true;
+  ntpLastSync = time(nullptr);
+  if (!saveClock()) {
+    loggingFailed = true;
+    Serial.println("Logging stopped; clock checkpoint failed after NTP sync.");
+    return;
+  }
+  if (firstTime) {
+    Serial.println("Clock set from the internet.");
+  }
+}
+
+// Last logged start, captured or inferred, for Home Assistant. Survives deep sleep.
+RTC_DATA_ATTR time_t lastStartEpoch = 0;
+RTC_DATA_ATTR float lastStartBefore = NAN;
+RTC_DATA_ATTR float lastStartMin = NAN;
+RTC_DATA_ATTR float lastStartAfter = NAN;
+bool mqttStatePending = false;
+
+void recordLastStart(time_t when, float before, float min, float after) {
+  lastStartEpoch = when;
+  lastStartBefore = before;
+  lastStartMin = min;
+  lastStartAfter = after;
+  mqttStatePending = true;
+}
+
+void appendJsonField(String &body, const char *name, const String &value) {
+  if (body.length() > 1) {
+    body += ',';
+  }
+  body += '"';
+  body += name;
+  body += "\":";
+  body += value;
+}
+
+String jsonTimestamp(time_t when) {
+  char text[32];
+  if (when < MIN_TIMESTAMP || !formatCsvTimestamp(when, text, sizeof(text))) {
+    return "null";
+  }
+  return String('"') + text + '"';
+}
+
+void publishDiscovery() {
+  struct Entity {
+    const char *component;
+    const char *key;
+    const char *name;
+    const char *unit;
+    const char *deviceClass;
+    const char *stateClass;
+    const char *icon;
+    bool diagnostic;
+  };
+  static const Entity entities[] = {
+      {"sensor", "voltage", "Voltage", "V", "voltage", "measurement", nullptr, false},
+      {"sensor", "state", "State", nullptr, nullptr, nullptr, "mdi:car-battery", false},
+      {"sensor", "soc", "State of charge", "%", "battery", "measurement", nullptr, false},
+      {"sensor", "charge_peak", "Charging voltage (drive peak)", "V", "voltage", "measurement", nullptr, false},
+      {"sensor", "drain", "Parked drain", "mV/d", nullptr, "measurement", "mdi:battery-arrow-down", false},
+      {"sensor", "today_min", "Lowest today", "V", "voltage", "measurement", nullptr, false},
+      {"sensor", "today_max", "Highest today", "V", "voltage", "measurement", nullptr, false},
+      {"sensor", "starts_today", "Starts today", nullptr, nullptr, "measurement", "mdi:engine", false},
+      {"sensor", "last_start", "Last start", nullptr, "timestamp", nullptr, nullptr, false},
+      {"sensor", "last_start_min", "Last start lowest voltage", "V", "voltage", "measurement", nullptr, false},
+      {"sensor", "last_start_after", "Last start voltage after", "V", "voltage", "measurement", nullptr, false},
+      {"sensor", "drives_week", "Drives this week", nullptr, nullptr, "measurement", "mdi:car", false},
+      {"sensor", "short_drives_week", "Short drives this week", nullptr, nullptr, "measurement", "mdi:car-clock", false},
+      {"sensor", "last_drive_min", "Last drive", "min", "duration", "measurement", nullptr, false},
+      {"sensor", "park_check", "After parking", nullptr, nullptr, nullptr, "mdi:sleep", false},
+      {"sensor", "park_drain", "Fall 3-8 h after parking", "mV/h", nullptr, "measurement", "mdi:battery-arrow-down-outline", false},
+      {"sensor", "firmware", "Firmware", nullptr, nullptr, nullptr, "mdi:chip", true},
+      {"sensor", "updated", "Last reading", nullptr, "timestamp", nullptr, nullptr, true},
+      {"sensor", "rssi", "Hotspot signal", "dBm", "signal_strength", "measurement", nullptr, true},
+      {"binary_sensor", "online", "Awake", nullptr, "connectivity", nullptr, nullptr, true},
+  };
+  char topic[128];
+  char payload[768];
+  for (const Entity &e : entities) {
+    snprintf(topic, sizeof(topic), "%s/%s/%s/%s/config", DISCOVERY_PREFIX, e.component, deviceId, e.key);
+    int n = snprintf(payload, sizeof(payload),
+                     "{\"name\":\"%s\",\"unique_id\":\"%s_%s\",\"object_id\":\"car_battery_%s\"",
+                     e.name, deviceId, e.key, e.key);
+    if (strcmp(e.key, "online") == 0) {
+      n += snprintf(payload + n, sizeof(payload) - n,
+                    ",\"state_topic\":\"%s\",\"payload_on\":\"online\",\"payload_off\":\"offline\"",
+                    statusTopic);
+    } else {
+      n += snprintf(payload + n, sizeof(payload) - n,
+                    ",\"state_topic\":\"%s\",\"value_template\":\"{{ value_json.%s }}\"", stateTopic, e.key);
+    }
+    if (e.unit) n += snprintf(payload + n, sizeof(payload) - n, ",\"unit_of_measurement\":\"%s\"", e.unit);
+    if (e.deviceClass) n += snprintf(payload + n, sizeof(payload) - n, ",\"device_class\":\"%s\"", e.deviceClass);
+    if (e.stateClass) n += snprintf(payload + n, sizeof(payload) - n, ",\"state_class\":\"%s\"", e.stateClass);
+    if (e.icon) n += snprintf(payload + n, sizeof(payload) - n, ",\"icon\":\"%s\"", e.icon);
+    if (e.diagnostic) n += snprintf(payload + n, sizeof(payload) - n, ",\"entity_category\":\"diagnostic\"");
+    n += snprintf(payload + n, sizeof(payload) - n,
+                  ",\"device\":{\"identifiers\":[\"%s\"],\"name\":\"Car battery\","
+                  "\"manufacturer\":\"DIY\",\"model\":\"ESP32-C3 battery monitor\"}}",
+                  deviceId);
+    if (n >= static_cast<int>(sizeof(payload)) || !mqtt.publish(topic, payload, true)) {
+      Serial.printf("ERROR: MQTT discovery for %s failed.\n", e.key);
+    }
+  }
+}
+
+void publishState() {
+  if (!voltageChecked || !voltagePresent) {
+    return;
+  }
+  const time_t now = time(nullptr);
+  const char *state = batteryState(now);
+  const float drain = drainRate();
+  String body = "{";
+  appendJsonField(body, "voltage", String(lastVoltage, 3));
+  appendJsonField(body, "state", String('"') + state + '"');
+  appendJsonField(body, "soc", strcmp(state, "rested") == 0 ? String(stateOfCharge(lastVoltage), 0) : String("null"));
+  appendJsonField(body, "charge_peak", jsonNumber(health.chargeVoltage, 2));
+  appendJsonField(body, "drain", std::isnan(drain) ? String("null") : String(drain * 1000.0f, 0));
+  appendJsonField(body, "today_min", jsonNumber(health.dayMin, 3));
+  appendJsonField(body, "today_max", jsonNumber(health.dayMax, 3));
+  appendJsonField(body, "starts_today", String(health.dayStarts));
+  appendJsonField(body, "last_start", jsonTimestamp(lastStartEpoch));
+  appendJsonField(body, "last_start_before", jsonNumber(lastStartBefore, 2));
+  appendJsonField(body, "last_start_min", jsonNumber(lastStartMin, 2));
+  appendJsonField(body, "last_start_after", jsonNumber(lastStartAfter, 2));
+  appendTripsMqtt(body, now);
+  appendJsonField(body, "firmware", "\"" FIRMWARE_VERSION "\"");
+  appendJsonField(body, "updated", clockReady() ? jsonTimestamp(now) : String("null"));
+  appendJsonField(body, "rssi", String(WiFi.RSSI()));
+  body += '}';
+  if (mqtt.publish(stateTopic, body.c_str(), true)) {
+    mqttStatePending = false;
+    mqttLastPublishMs = millis();
+    mqttEverPublished = true;
+  }
+}
+
+void serviceMqtt() {
+  if (!mqttEnabled() || !wifiReady || WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  if (!mqtt.connected()) {
+    const uint32_t now = millis();
+    if (!mqttFirstAttempt && now - mqttAttemptMs < MQTT_RETRY_MS) {
+      return;
+    }
+    mqttFirstAttempt = false;
+    mqttAttemptMs = now;
+    if (!mqtt.connect(deviceId, net.mqttUser[0] ? net.mqttUser : nullptr,
+                      net.mqttPassword[0] ? net.mqttPassword : nullptr, statusTopic, 0, true,
+                      "offline")) {
+      Serial.printf("MQTT connect to %s:%u failed (state %d).\n", net.mqttHost, net.mqttPort, mqtt.state());
+      return;
+    }
+    mqttConnectedMs = now;
+    Serial.println("MQTT connected.");
+    mqtt.publish(statusTopic, "online", true);
+    publishDiscovery();
+    mqttStatePending = true;
+  }
+  mqtt.loop();
+  if (mqttStatePending) {
+    publishState();
+  }
+}
+
+void setupMqtt() {
+  if (!mqttEnabled()) {
+    return;
+  }
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(deviceId, sizeof(deviceId), "car_battery_%02x%02x%02x", mac[3], mac[4], mac[5]);
+  snprintf(stateTopic, sizeof(stateTopic), "%s/%s/state", MQTT_BASE_TOPIC, deviceId);
+  snprintf(statusTopic, sizeof(statusTopic), "%s/%s/status", MQTT_BASE_TOPIC, deviceId);
+  if (net.mqttTls) {
+#ifdef MQTT_CA_CERT
+    mqttSecure.setCACert(MQTT_CA_CERT);
+#else
+    mqttSecure.setInsecure();  // encrypted, but the server certificate is not checked
+#endif
+    mqttSecure.setHandshakeTimeout(10);
+    mqttSecure.setTimeout(5);
+    mqtt.setClient(mqttSecure);
+  } else {
+    mqttPlain.setTimeout(5);
+    mqtt.setClient(mqttPlain);
+  }
+  mqtt.setServer(net.mqttHost, net.mqttPort);
+  mqtt.setBufferSize(1024);
+  mqtt.setSocketTimeout(5);
+  mqtt.setKeepAlive(30);
+}
+
+// Sends the latest reading and marks the board offline before deep sleep.
+void stopMqtt() {
+  if (!mqttEnabled() || !mqtt.connected()) {
+    return;
+  }
+  if (mqttStatePending) {
+    publishState();
+  }
+  mqtt.publish(statusTopic, "offline", true);
+  mqtt.loop();
+  mqtt.disconnect();
+  delay(100);  // let the TCP stack send the last packets
+}
+
+// ---- drives and the parked period ----
+// A drive is a charging period. Its start comes from the crank when one was captured; the
+// board stays awake while the engine runs, so its end is accurate to one reading.
+// After a drive, hourly average voltages show whether the car went to sleep.
+
+void saveTrips() {
+  if (!storeReady) {
+    return;
+  }
+  esp_err_t result = nvs_set_blob(store, "trips", &trips, sizeof(trips));
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  if (result != ESP_OK) {
+    Serial.printf("ERROR: Cannot save drives (%d).\n", result);
+  }
+}
+
+void resetTrips() {
+  trips = {};
+  trips.magic = TRIPS_MAGIC;
+  trips.prevSettledH = NAN;
+  trips.prevEarlyMvH = NAN;
+}
+
+void loadTrips() {
+  if (trips.magic == TRIPS_MAGIC) {
+    return;  // kept in RTC memory through deep sleep
+  }
+  TripState stored{};
+  size_t length = sizeof(stored);
+  if (storeReady && nvs_get_blob(store, "trips", &stored, &length) == ESP_OK &&
+      length == sizeof(stored) && stored.magic == TRIPS_MAGIC) {
+    trips = stored;
+  } else {
+    resetTrips();
+  }
+}
+
+// Clears the drive history and the parked profile, keeping a drive in progress.
+void clearTripHistory() {
+  const TripState current = trips;
+  resetTrips();
+  trips.open = current.open;
+  trips.start = current.start;
+  trips.lastCharge = current.lastCharge;
+  trips.peak = current.peak;
+  trips.before = current.before;
+  trips.sum = current.sum;
+  trips.count = current.count;
+  saveTrips();
+}
+
+struct ParkAnalysis {
+  float settledH;   // hours after parking when the hourly fall dropped under PARK_SETTLED_MV_H
+  float earlyMvH;   // fall rate 3-8 h after parking, mV/h (positive = falling)
+  int hours;        // hours with data so far
+};
+
+ParkAnalysis analysePark() {
+  ParkAnalysis a{NAN, NAN, 0};
+  if (trips.parkStart == 0) {
+    return a;
+  }
+  float avg[PARK_HOURS];
+  for (int h = 0; h < PARK_HOURS; ++h) {
+    avg[h] = trips.hourCount[h] ? trips.hourSum[h] / trips.hourCount[h] : NAN;
+    if (trips.hourCount[h]) {
+      a.hours = h + 1;
+    }
+  }
+  // settled: from this hour on, two hourly falls in a row are small
+  for (int h = 1; h + 2 < PARK_HOURS; ++h) {
+    if (std::isnan(avg[h]) || std::isnan(avg[h + 1]) || std::isnan(avg[h + 2])) {
+      continue;
+    }
+    if ((avg[h] - avg[h + 1]) * 1000 < PARK_SETTLED_MV_H &&
+        (avg[h + 1] - avg[h + 2]) * 1000 < PARK_SETTLED_MV_H) {
+      a.settledH = h;
+      break;
+    }
+  }
+  // early fall: least squares over the hourly averages from 3 h to 8 h
+  double n = 0, st = 0, sv = 0, stt = 0, stv = 0;
+  int first = -1, last = -1;
+  for (int h = 3; h <= 8; ++h) {
+    if (std::isnan(avg[h])) {
+      continue;
+    }
+    const double t = h + 0.5;
+    n += 1;
+    st += t;
+    sv += avg[h];
+    stt += t * t;
+    stv += t * avg[h];
+    if (first < 0) {
+      first = h;
+    }
+    last = h;
+  }
+  const double denominator = n * stt - st * st;
+  if (n >= 3 && last - first >= 3 && denominator > 0) {
+    a.earlyMvH = static_cast<float>(-(n * stv - st * sv) / denominator * 1000.0);
+  }
+  return a;
+}
+
+const char *parkVerdict(const ParkAnalysis &a) {
+  return std::isnan(a.earlyMvH) ? nullptr : a.earlyMvH > PARK_AWAKE_MV_H ? "awake" : "ok";
+}
+
+void closeTrip() {
+  const time_t end = trips.lastCharge;
+  const uint32_t minutes = static_cast<uint32_t>(std::max<int64_t>(0, end - trips.start) + 30) / 60;
+  const bool charger = end - trips.start > CHARGER_S;
+  char timestamp[32];
+  if (filesystemReady && formatCsvTimestamp(trips.start, timestamp, sizeof(timestamp))) {
+    char before[12] = "";
+    if (!std::isnan(trips.before)) {
+      snprintf(before, sizeof(before), "%.2f", trips.before);
+    }
+    char row[112];
+    snprintf(row, sizeof(row), "%s,%s,%lu,%.2f,%.2f,%s\n", timestamp, charger ? "charger" : "drive",
+             static_cast<unsigned long>(minutes), trips.peak,
+             trips.count ? trips.sum / trips.count : trips.peak, before);
+    if (appendCsvRow(TRIPS_VFS_PATH, TRIPS_HEADER, row)) {
+      Serial.print("Drive logged: ");
+      Serial.print(row);
+    }
+  }
+  TripRecord &record = trips.recent[trips.recentNext];
+  record.start = trips.start;
+  record.minutes = static_cast<uint16_t>(std::min<uint32_t>(minutes, 65535));
+  record.charger = charger;
+  trips.recentNext = (trips.recentNext + 1) % TRIP_HISTORY;
+  if (trips.recentCount < TRIP_HISTORY) {
+    ++trips.recentCount;
+  }
+  trips.open = false;
+  trips.parkStart = end;  // the parked period starts where charging stopped
+  memset(trips.hourSum, 0, sizeof(trips.hourSum));
+  memset(trips.hourCount, 0, sizeof(trips.hourCount));
+  mqttStatePending = true;
+  saveTrips();
+}
+
+// Called with every logged reading, after the health update.
+void updateTrips(time_t now, float voltage, bool charging) {
+  const time_t gap = config.sleepSeconds + config.awakeSeconds + TRIP_END_S;
+  if (trips.open && (charging ? now - trips.lastCharge > gap : now - trips.lastCharge >= TRIP_END_S)) {
+    closeTrip();  // charging stopped, or a gap longer than one sleep cycle hides a stop
+  }
+  if (charging) {
+    if (!trips.open) {
+      const ParkAnalysis park = analysePark();
+      if (park.hours > 0) {
+        trips.prevSettledH = park.settledH;
+        trips.prevEarlyMvH = park.earlyMvH;
+      }
+      trips.parkStart = 0;
+      trips.open = true;
+      const bool fromCrank = lastStartEpoch != 0 && now >= lastStartEpoch && now - lastStartEpoch < 180;
+      trips.start = fromCrank ? lastStartEpoch : now;
+      trips.before = fromCrank && !std::isnan(lastStartBefore) ? lastStartBefore : health.lastRestVoltage;
+      trips.peak = voltage;
+      trips.sum = 0;
+      trips.count = 0;
+      saveTrips();
+    }
+    trips.lastCharge = now;
+    trips.peak = std::max(trips.peak, voltage);
+    trips.sum += voltage;
+    ++trips.count;
+  } else if (!trips.open && trips.parkStart != 0 && !crankBusy.load()) {
+    const time_t since = now - trips.parkStart;
+    if (since >= 0 && since < PARK_HOURS * 3600) {
+      const int hour = static_cast<int>(since / 3600);
+      trips.hourSum[hour] += voltage;
+      ++trips.hourCount[hour];
+    }
+  }
+}
+
+// Stay awake while the engine runs, so the drive's end and any restarts are seen.
+bool holdAwakeForDrive(time_t now) {
+  return trips.open && now - trips.start < TRIP_HOLD_MAX_S && now - trips.lastCharge < TRIP_END_S + 60;
+}
+
+struct WeekStats {
+  uint32_t drives, shortDrives, minutes, longest;
+};
+
+WeekStats weekStats(time_t now) {
+  WeekStats w{0, 0, 0, 0};
+  for (int i = 0; i < trips.recentCount; ++i) {
+    const TripRecord &r = trips.recent[i];
+    if (r.charger || r.start > now || now - r.start >= 7 * 86400) {
+      continue;
+    }
+    ++w.drives;
+    w.minutes += r.minutes;
+    w.longest = std::max<uint32_t>(w.longest, r.minutes);
+    if (r.minutes < SHORT_TRIP_MIN) {
+      ++w.shortDrives;
+    }
+  }
+  return w;
+}
+
+// Mostly short drives and none long enough to recharge what the starts took.
+bool mostlyShort(const WeekStats &w) {
+  return w.drives >= 3 && w.shortDrives * 2 >= w.drives && w.longest < 30;
+}
+
+const TripRecord *lastTrip() {
+  return trips.recentCount ? &trips.recent[(trips.recentNext + TRIP_HISTORY - 1) % TRIP_HISTORY] : nullptr;
+}
+
+// Drive and parking fields of the MQTT state.
+void appendTripsMqtt(String &body, time_t now) {
+  const WeekStats w = weekStats(now);
+  const TripRecord *last = lastTrip();
+  const ParkAnalysis park = analysePark();
+  const char *verdict = parkVerdict(park);
+  appendJsonField(body, "drives_week", String(w.drives));
+  appendJsonField(body, "short_drives_week", String(w.shortDrives));
+  appendJsonField(body, "mostly_short", mostlyShort(w) ? "true" : "false");
+  appendJsonField(body, "last_drive_min", last ? String(last->minutes) : String("null"));
+  appendJsonField(body, "park_check", String("\"") +
+                  (trips.open ? "driving" : verdict ? (strcmp(verdict, "ok") == 0 ? "asleep" : "awake") : "collecting") + "\"");
+  appendJsonField(body, "park_drain", jsonNumber(park.earlyMvH, 1));
+}
+
+// "drives" and "parked" objects for /api/health.
+void appendTripsJson(String &body, time_t now) {
+  const WeekStats w = weekStats(now);
+  const TripRecord *last = lastTrip();
+  body += ",\"drives\":{\"driving_now\":";
+  body += trips.open ? "true" : "false";
+  body += ",\"current_min\":";
+  body += trips.open ? String(static_cast<long>((now - trips.start) / 60)) : String("null");
+  body += ",\"week\":{\"count\":";
+  body += String(w.drives);
+  body += ",\"short\":";
+  body += String(w.shortDrives);
+  body += ",\"minutes\":";
+  body += String(w.minutes);
+  body += ",\"longest_min\":";
+  body += String(w.longest);
+  body += "},\"mostly_short\":";
+  body += mostlyShort(w) ? "true" : "false";
+  body += ",\"short_min\":";
+  body += String(SHORT_TRIP_MIN);
+  body += ",\"last\":";
+  if (last) {
+    body += "{\"start\":";
+    body += jsonTimestamp(last->start);
+    body += ",\"minutes\":";
+    body += String(last->minutes);
+    body += ",\"charger\":";
+    body += last->charger ? "true" : "false";
+    body += '}';
+  } else {
+    body += "null";
+  }
+  const ParkAnalysis park = analysePark();
+  const char *verdict = parkVerdict(park);
+  body += "},\"parked\":{\"since_s\":";
+  body += trips.parkStart && !trips.open ? String(static_cast<long>(now - trips.parkStart)) : String("null");
+  body += ",\"hours\":[";
+  for (int h = 0; h < park.hours; ++h) {
+    if (h) {
+      body += ',';
+    }
+    body += trips.hourCount[h] ? String(trips.hourSum[h] / trips.hourCount[h], 3) : String("null");
+  }
+  body += "],\"settled_h\":";
+  body += jsonNumber(park.settledH, 0);
+  body += ",\"early_mv_h\":";
+  body += jsonNumber(park.earlyMvH, 1);
+  body += ",\"verdict\":";
+  body += verdict ? String("\"") + verdict + "\"" : String("null");
+  body += ",\"awake_mv_h\":";
+  body += String(PARK_AWAKE_MV_H, 0);
+  body += ",\"previous\":{\"settled_h\":";
+  body += jsonNumber(trips.prevSettledH, 0);
+  body += ",\"early_mv_h\":";
+  body += jsonNumber(trips.prevEarlyMvH, 1);
+  body += "}}";
+}
+
+// ---- firmware updates from GitHub releases ----
+// While the phone hotspot gives internet, the board asks github.com which release is the
+// latest (the redirect of /releases/latest names its tag) and installs its firmware.bin.
+// TLS is checked against the roots in github_roots.h. Only release builds update themselves.
+constexpr time_t OTA_CHECK_INTERVAL_S = 6 * 3600;
+constexpr uint32_t OTA_RETRY_MS = 10 * 60 * 1000;  // after a failed automatic check
+RTC_DATA_ATTR time_t otaLastCheck = 0;
+char otaLatest[32] = "";          // latest release tag, "" until checked
+const char *otaStatus = "idle";   // idle, checking, up_to_date, available, installing, failed
+String otaMessage;
+time_t otaCheckedEpoch = 0;
+uint32_t otaFailedMs = 0;
+bool otaFailed = false;
+bool otaCheckRequested = false;
+bool otaInstallRequested = false;
+uint32_t restartAtMs = 0;         // 0 = no restart planned
+
+struct Version {
+  int major, minor, patch;
+  bool valid;
+};
+
+Version parseVersion(const char *text) {
+  Version v{0, 0, 0, false};
+  if (*text == 'v' || *text == 'V') {
+    ++text;
+  }
+  char tail = 0;
+  const int n = sscanf(text, "%d.%d.%d%c", &v.major, &v.minor, &v.patch, &tail);
+  v.valid = n == 3 || (n == 2 && sscanf(text, "%d.%d%c", &v.major, &v.minor, &tail) == 2);
+  return v;
+}
+
+bool versionNewer(const char *candidate, const char *installed) {
+  const Version a = parseVersion(candidate), b = parseVersion(installed);
+  if (!a.valid || !b.valid) {
+    return false;
+  }
+  if (a.major != b.major) return a.major > b.major;
+  if (a.minor != b.minor) return a.minor > b.minor;
+  return a.patch > b.patch;
+}
+
+bool releaseBuild() {
+  return parseVersion(FIRMWARE_VERSION).valid;
+}
+
+bool online() {
+  return hotspotEnabled() && wifiReady && WiFi.status() == WL_CONNECTED;
+}
+
+void setupGithubClient(WiFiClientSecure &client) {
+  client.setCACert(GITHUB_ROOTS);
+  client.setHandshakeTimeout(15);
+  client.setTimeout(15);
+}
+
+// Reads the latest release tag from the redirect of github.com/<repo>/releases/latest.
+bool fetchLatestTag(char *tag, size_t capacity, String &error) {
+  WiFiClientSecure client;
+  setupGithubClient(client);
+  HTTPClient http;
+  if (!http.begin(client, String("https://github.com/") + GITHUB_REPO + "/releases/latest")) {
+    error = "Cannot reach GitHub.";
+    return false;
+  }
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  http.setUserAgent("CarBatteryMonitor/" FIRMWARE_VERSION);
+  const char *headers[] = {"Location"};
+  http.collectHeaders(headers, 1);
+  const int code = http.GET();
+  const String location = http.header("Location");
+  http.end();
+  if (code < 0) {
+    error = String("Cannot reach GitHub: ") + HTTPClient::errorToString(code);
+    return false;
+  }
+  const int at = location.indexOf("/releases/tag/");
+  if ((code == 301 || code == 302) && at >= 0) {
+    copyText(tag, capacity, location.substring(at + 14).c_str());
+    return true;
+  }
+  if (code == 404 || (code == 302 && location.endsWith("/releases"))) {
+    error = "No release is published yet.";
+  } else {
+    error = String("Unexpected answer from GitHub (HTTP ") + code + ").";
+  }
+  return false;
+}
+
+// Saves what lives in RTC memory, which a restart into new firmware does not keep.
+void saveStateForRestart() {
+  saveHealth();
+  saveTrips();
+  if (clockReady()) {
+    saveClock();
+  }
+}
+
+bool installRelease(const char *tag, String &error) {
+  if (mqtt.connected()) {
+    mqtt.publish(statusTopic, "offline", true);
+    mqtt.disconnect();  // frees its TLS memory for the download
+  }
+  saveStateForRestart();
+  WiFiClientSecure client;
+  setupGithubClient(client);
+  httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(false);
+  const String url = String("https://github.com/") + GITHUB_REPO + "/releases/download/" + tag + "/firmware.bin";
+  Serial.printf("Installing firmware %s from %s\n", tag, url.c_str());
+  const t_httpUpdate_return result = httpUpdate.update(client, url);
+  if (result == HTTP_UPDATE_OK) {
+    return true;
+  }
+  error = httpUpdate.getLastErrorString();
+  if (httpUpdate.getLastError() == HTTP_UE_SERVER_FILE_NOT_FOUND) {
+    error = String("Release ") + tag + " has no firmware.bin.";
+  }
+  return false;
+}
+
+void restartSoon(uint32_t delayMs) {
+  restartAtMs = millis() + delayMs;
+  if (restartAtMs == 0) {
+    restartAtMs = 1;
+  }
+}
+
+void serviceRestart() {
+  if (restartAtMs == 0 || static_cast<int32_t>(millis() - restartAtMs) < 0) {
+    return;
+  }
+  saveStateForRestart();
+  Serial.println("Restarting.");
+  Serial.flush();
+  ESP.restart();
+}
+
+void serviceOta() {
+  if (restartAtMs != 0) {
+    return;
+  }
+  const time_t now = time(nullptr);
+  const uint32_t nowMs = millis();
+  const bool automatic = net.autoUpdate && releaseBuild() && clockReady() && !liveActive() &&
+                         (otaLastCheck == 0 || now - otaLastCheck >= OTA_CHECK_INTERVAL_S || now < otaLastCheck) &&
+                         (!otaFailed || nowMs - otaFailedMs >= OTA_RETRY_MS);
+  const bool requested = otaCheckRequested || otaInstallRequested;
+  if (!requested && !(automatic && online())) {
+    return;
+  }
+  const bool install = otaInstallRequested;
+  otaCheckRequested = otaInstallRequested = false;
+  if (!online()) {
+    otaStatus = "failed";
+    otaMessage = "Needs the phone hotspot for internet.";
+    return;
+  }
+  otaStatus = "checking";
+  String error;
+  char tag[32];
+  if (!fetchLatestTag(tag, sizeof(tag), error)) {
+    otaStatus = "failed";
+    otaMessage = error;
+    otaFailed = true;
+    otaFailedMs = nowMs;
+    Serial.printf("Update check failed: %s\n", error.c_str());
+    return;
+  }
+  otaFailed = false;
+  otaLastCheck = now;
+  otaCheckedEpoch = now;
+  copyText(otaLatest, sizeof(otaLatest), tag);
+  const bool newer = versionNewer(tag, FIRMWARE_VERSION);
+  // From a dev build, a requested install accepts any release.
+  const bool installable = newer || (install && !releaseBuild() && strcmp(tag, FIRMWARE_VERSION) != 0);
+  otaStatus = installable ? "available" : "up_to_date";
+  otaMessage = "";
+  Serial.printf("Latest release %s, installed %s.\n", tag, FIRMWARE_VERSION);
+  // Automatic installs wait until the car is parked, so a drive is logged in one piece.
+  if (!installable || !(install || (automatic && !trips.open))) {
+    return;
+  }
+  otaStatus = "installing";
+  if (installRelease(tag, error)) {
+    Serial.printf("Firmware %s installed.\n", tag);
+    restartSoon(500);
+  } else {
+    otaStatus = "failed";
+    otaMessage = error;
+    otaFailed = true;
+    otaFailedMs = millis();
+    Serial.printf("Update failed: %s\n", error.c_str());
+  }
+}
+
 // ---- deep sleep and the monitoring cycle ----
 void enterDeepSleep() {
   if (!saveClock()) {
@@ -966,6 +1923,7 @@ void enterDeepSleep() {
     return;
   }
   saveHealth();
+  saveTrips();
   const esp_err_t result = esp_sleep_enable_timer_wakeup(config.sleepSeconds * 1000000ULL);
   if (result != ESP_OK) {
     Serial.printf("ERROR: Cannot enable sleep timer (%d).\n", result);
@@ -982,6 +1940,7 @@ void enterDeepSleep() {
   }
   gpio_deep_sleep_hold_en();
   if (wifiReady) {
+    stopMqtt();
     webServer.stop();
     const bool apStopped = WiFi.softAPdisconnect(true);
     const bool radioStopped = WiFi.mode(WIFI_OFF);
@@ -1057,6 +2016,9 @@ void serviceMonitoring() {
   } else if (cycleComplete && liveActive()) {
     cycleStartedMs = now;
     Serial.println("Live view open; postponing sleep.");
+  } else if (cycleComplete && holdAwakeForDrive(time(nullptr))) {
+    cycleStartedMs = now;
+    Serial.println("Engine running; staying awake through the drive.");
   } else if (cycleComplete) {
     cycleActive = false;
     if (DEEP_SLEEP_ENABLED) {
@@ -1070,6 +2032,7 @@ void serviceMonitoring() {
     return;
   }
   updateHealth(voltage);
+  mqttStatePending = true;
   if (!appendMeasurement(voltage)) {
     loggingFailed = true;
     Serial.println("Logging stopped; staying awake for recovery.");
@@ -1088,6 +2051,7 @@ bool formatFilesystem() {
   filesystemReady = true;
   loggingFailed = false;
   resetDay(health.dayKey);
+  clearTripHistory();
   Serial.println("Filesystem initialized. ALL previous logs erased.");
   return true;
 }
@@ -1203,6 +2167,263 @@ void handleWebStatus() {
   sendJson(body);
 }
 
+String jsonString(const char *text) {
+  String out = "\"";
+  for (const char *p = text; *p; ++p) {
+    if (*p == '"' || *p == '\\') {
+      out += '\\';
+    }
+    if (static_cast<uint8_t>(*p) >= 0x20) {
+      out += *p;
+    }
+  }
+  return out + '"';
+}
+
+String secondsAgo(uint32_t sinceMs, bool valid) {
+  return valid ? String((millis() - sinceMs) / 1000) : String("null");
+}
+
+// Board access point, phone hotspot and MQTT, for the Settings tab.
+void handleWebNetwork() {
+  const uint32_t now = millis();
+  String body = "{\"ap\":{\"name\":";
+  body += jsonString(AP_NAME);
+  body += ",\"address\":\"192.168.4.1\",\"clients\":";
+  body += String(WiFi.softAPgetStationNum());
+  body += "},\"hotspot\":{\"configured\":";
+  body += hotspotEnabled() ? "true" : "false";
+  body += ",\"name\":";
+  body += jsonString(net.hotspotSsid);
+  const bool connected = hotspotEnabled() && WiFi.status() == WL_CONNECTED;
+  const char *hotspotState = !hotspotEnabled() ? "off" : connected ? "connected" :
+                             hotspotTrying ? "joining" :
+                             hotspotFailure == WL_NO_SSID_AVAIL ? "not_found" :
+                             hotspotFailure == WL_CONNECT_FAILED ? "rejected" :
+                             hotspotFailure == WL_CONNECTION_LOST ? "lost" : "waiting";
+  body += ",\"state\":\"";
+  body += hotspotState;
+  body += "\",\"address\":";
+  body += connected ? jsonString(WiFi.localIP().toString().c_str()) : String("null");
+  body += ",\"rssi\":";
+  body += connected ? String(WiFi.RSSI()) : String("null");
+  body += ",\"connected_s\":";
+  body += secondsAgo(hotspotConnectedMs, connected);
+  body += ",\"retry_s\":";
+  body += hotspotEnabled() && !connected && !hotspotTrying
+              ? String(static_cast<long>(HOTSPOT_RETRY_MS - std::min(HOTSPOT_RETRY_MS, now - hotspotAttemptMs)) / 1000)
+              : String("null");
+  body += ",\"clock_synced_s\":";
+  body += ntpLastSync ? String(static_cast<long>(time(nullptr) - ntpLastSync)) : String("null");
+  body += "},\"mqtt\":{\"configured\":";
+  body += mqttEnabled() ? "true" : "false";
+  body += ",\"host\":";
+  body += jsonString(net.mqttHost);
+  body += ",\"port\":";
+  body += String(net.mqttPort);
+  body += ",\"tls\":";
+  body += net.mqttTls ? "true" : "false";
+  body += ",\"connected\":";
+  body += mqttEnabled() && mqtt.connected() ? "true" : "false";
+  body += ",\"error\":";
+  body += String(mqtt.state());
+  body += ",\"tried\":";
+  body += mqttFirstAttempt ? "false" : "true";
+  body += ",\"connected_s\":";
+  body += secondsAgo(mqttConnectedMs, mqttEnabled() && mqtt.connected());
+  body += ",\"published_s\":";
+  body += secondsAgo(mqttLastPublishMs, mqttEverPublished);
+  body += ",\"topic\":";
+  body += jsonString(stateTopic);
+  body += "}}";
+  sendJson(body);
+}
+
+// ---- Settings: firmware and connections ----
+void handleWebUpdateGet() {
+  const time_t now = time(nullptr);
+  String body = "{\"version\":";
+  body += jsonString(FIRMWARE_VERSION);
+  body += ",\"release_build\":";
+  body += releaseBuild() ? "true" : "false";
+  body += ",\"repo\":";
+  body += jsonString(GITHUB_REPO);
+  body += ",\"auto\":";
+  body += net.autoUpdate ? "true" : "false";
+  body += ",\"online\":";
+  body += online() ? "true" : "false";
+  body += ",\"latest\":";
+  body += otaLatest[0] ? jsonString(otaLatest) : String("null");
+  body += ",\"newer\":";
+  body += otaLatest[0] && versionNewer(otaLatest, FIRMWARE_VERSION) ? "true" : "false";
+  body += ",\"checked_s\":";
+  body += otaCheckedEpoch ? String(static_cast<long>(now - otaCheckedEpoch)) : String("null");
+  body += ",\"status\":\"";
+  body += restartAtMs ? "restarting" : otaCheckRequested || otaInstallRequested ? "checking" : otaStatus;
+  body += "\",\"message\":";
+  body += jsonString(otaMessage.c_str());
+  body += '}';
+  sendJson(body);
+}
+
+// action=check | install | auto (with value=1 or 0)
+void handleWebUpdatePost() {
+  const String action = webServer.arg("action");
+  if (action == "check") {
+    otaCheckRequested = true;
+  } else if (action == "install") {
+    otaInstallRequested = true;
+  } else if (action == "auto") {
+    net.autoUpdate = webServer.arg("value") == "1";
+    if (!saveNetConfig()) {
+      sendWebError(500, "Cannot save the setting.");
+      return;
+    }
+  } else {
+    sendWebError(400, "Unknown action.");
+    return;
+  }
+  if (action != "auto" && !online()) {
+    otaCheckRequested = otaInstallRequested = false;
+    sendWebError(409, "Needs the phone hotspot for internet. Or upload firmware.bin from a file.");
+    return;
+  }
+  handleWebUpdateGet();
+}
+
+// Firmware upload from the browser: the body is written straight into the spare app slot.
+String uploadError;
+
+void handleFirmwareUpload() {
+  HTTPUpload &upload = webServer.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    uploadError = "";
+    Serial.printf("Firmware upload: %s\n", upload.filename.c_str());
+    if (mqtt.connected()) {
+      mqtt.disconnect();
+    }
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+      uploadError = Update.errorString();
+    }
+  } else if (upload.status == UPLOAD_FILE_WRITE) {
+    if (uploadError.isEmpty() && Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+      uploadError = Update.errorString();
+    }
+  } else if (upload.status == UPLOAD_FILE_END) {
+    if (uploadError.isEmpty() && !Update.end(true)) {
+      uploadError = Update.errorString();
+    }
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    Update.abort();
+    uploadError = "The upload was interrupted.";
+  }
+}
+
+void handleFirmwareUploadDone() {
+  if (!uploadError.isEmpty() || !Update.isFinished()) {
+    if (Update.isRunning()) {
+      Update.abort();
+    }
+    const String message = String("Not installed: ") +
+                           (uploadError.isEmpty() ? "no file received." : uploadError.c_str()) +
+                           " Use firmware.bin from a release.";
+    sendWebError(400, message.c_str());
+    return;
+  }
+  webServer.sendHeader("Cache-Control", "no-store");
+  webServer.send(200, "text/plain", "Installed. The board restarts now; reconnect to its Wi-Fi in about 20 s.");
+  restartSoon(1000);
+}
+
+void handleWebConnectionsGet() {
+  String body = "{\"ap_name\":";
+  body += jsonString(AP_NAME);
+  body += ",\"ap_password_default\":";
+  body += strcmp(net.apPassword, DEFAULT_AP_PASSWORD) == 0 ? "true" : "false";
+  body += ",\"hotspot_ssid\":";
+  body += jsonString(net.hotspotSsid);
+  body += ",\"hotspot_password_set\":";
+  body += net.hotspotPassword[0] ? "true" : "false";
+  body += ",\"mqtt_host\":";
+  body += jsonString(net.mqttHost);
+  body += ",\"mqtt_port\":";
+  body += String(net.mqttPort);
+  body += ",\"mqtt_tls\":";
+  body += net.mqttTls ? "true" : "false";
+  body += ",\"mqtt_user\":";
+  body += jsonString(net.mqttUser);
+  body += ",\"mqtt_password_set\":";
+  body += net.mqttPassword[0] ? "true" : "false";
+  body += '}';
+  sendJson(body);
+}
+
+// Empty password fields keep the stored password; clear_* fields remove one.
+void handleWebConnectionsPost() {
+  NetConfig next = net;
+  auto text = [&](const char *name, char *target, size_t capacity) -> bool {
+    if (!webServer.hasArg(name)) {
+      return true;
+    }
+    const String value = webServer.arg(name);
+    if (value.length() >= capacity) {
+      return false;
+    }
+    copyText(target, capacity, value.c_str());
+    return true;
+  };
+  const String ap = webServer.arg("ap_password");
+  if (!ap.isEmpty()) {
+    if (!validApPassword(ap.c_str())) {
+      sendWebError(400, "The board Wi-Fi password needs 8 to 63 characters.");
+      return;
+    }
+    copyText(next.apPassword, sizeof(next.apPassword), ap.c_str());
+  }
+  bool ok = text("hotspot_ssid", next.hotspotSsid, sizeof(next.hotspotSsid)) &&
+            text("mqtt_host", next.mqttHost, sizeof(next.mqttHost)) &&
+            text("mqtt_user", next.mqttUser, sizeof(next.mqttUser));
+  if (!webServer.arg("hotspot_password").isEmpty()) {
+    ok = ok && text("hotspot_password", next.hotspotPassword, sizeof(next.hotspotPassword));
+  } else if (webServer.arg("clear_hotspot_password") == "1") {
+    next.hotspotPassword[0] = '\0';
+  }
+  if (!webServer.arg("mqtt_password").isEmpty()) {
+    ok = ok && text("mqtt_password", next.mqttPassword, sizeof(next.mqttPassword));
+  } else if (webServer.arg("clear_mqtt_password") == "1") {
+    next.mqttPassword[0] = '\0';
+  }
+  if (!ok) {
+    sendWebError(400, "A value is too long.");
+    return;
+  }
+  if (next.hotspotPassword[0] && strlen(next.hotspotPassword) < 8) {
+    sendWebError(400, "A hotspot password has at least 8 characters.");
+    return;
+  }
+  if (webServer.hasArg("mqtt_port")) {
+    const long port = webServer.arg("mqtt_port").toInt();
+    if (port < 1 || port > 65535) {
+      sendWebError(400, "The MQTT port must be 1 to 65535.");
+      return;
+    }
+    next.mqttPort = static_cast<uint16_t>(port);
+  }
+  if (webServer.hasArg("mqtt_tls")) {
+    next.mqttTls = webServer.arg("mqtt_tls") == "1";
+  }
+  const NetConfig previous = net;
+  net = next;
+  if (!saveNetConfig()) {
+    net = previous;
+    sendWebError(500, "Cannot save the settings.");
+    return;
+  }
+  webServer.sendHeader("Cache-Control", "no-store");
+  webServer.send(200, "text/plain", "Saved. The board restarts to apply them; reconnect to its Wi-Fi in about 20 s.");
+  restartSoon(1500);
+}
+
 void handleWebHealth() {
   const time_t now = time(nullptr);
   const float drain = drainRate();
@@ -1213,13 +2434,16 @@ void handleWebHealth() {
   // charging system: now, or from the last drive
   const bool chargingNow = voltageChecked && lastVoltage >= CHARGING_VOLTAGE;
   const float chargeV = chargingNow ? lastVoltage : health.chargeVoltage;
-  const char *verdict = std::isnan(chargeV) ? nullptr :
-                        chargeV < CHARGING_LOW_VOLTAGE ? "low" :
-                        chargeV > CHARGING_HIGH_VOLTAGE ? "high" : "ok";
+  const float peakV = health.chargeVoltage;
+  const char *verdict = std::isnan(peakV) ? nullptr :
+                        peakV < CHARGING_LOW_VOLTAGE ? "low" :
+                        peakV > CHARGING_HIGH_VOLTAGE ? "high" : "ok";
   body += ",\"charging\":{\"now\":";
   body += chargingNow ? "true" : "false";
   body += ",\"voltage_v\":";
   body += jsonNumber(chargeV, 2);
+  body += ",\"peak_v\":";
+  body += jsonNumber(peakV, 2);
   body += ",\"verdict\":";
   body += verdict ? String("\"") + verdict + "\"" : String("null");
   body += ",\"since_s\":";
@@ -1262,7 +2486,9 @@ void handleWebHealth() {
   body += String(health.dayCount);
   body += ",\"starts\":";
   body += String(health.dayStarts);
-  body += "},\"crank_v\":";
+  body += '}';
+  appendTripsJson(body, now);
+  body += ",\"crank_v\":";
   body += String(config.crankMv / 1000.0f, 2);
   body += '}';
   sendJson(body);
@@ -1550,7 +2776,7 @@ void handleWebClearLogs() {
     sendWebError(400, "Missing confirmation.");
     return;
   }
-  for (const char *path : {CSV_VFS_PATH, OLD_CSV_VFS_PATH, STARTS_VFS_PATH, DAILY_VFS_PATH}) {
+  for (const char *path : {CSV_VFS_PATH, OLD_CSV_VFS_PATH, STARTS_VFS_PATH, DAILY_VFS_PATH, TRIPS_VFS_PATH}) {
     if (unlink(path) != 0 && errno != ENOENT) {
       sendWebError(500, "Cannot delete a log file.");
       return;
@@ -1558,6 +2784,7 @@ void handleWebClearLogs() {
   }
   resetDay(health.dayKey);
   saveHealth();
+  clearTripHistory();
   Serial.println("All logs cleared from Wi-Fi.");
   webServer.sendHeader("Cache-Control", "no-store");
   webServer.send(200, "text/plain", "Logs cleared.");
@@ -1636,8 +2863,8 @@ void sendFileDownload(const char *path, const char *vfsPath, const char *filenam
 void startWifi() {
   const IPAddress address(192, 168, 4, 1);
   const IPAddress mask(255, 255, 255, 0);
-  if (!WiFi.mode(WIFI_AP) || !WiFi.softAPConfig(address, address, mask) ||
-      !WiFi.softAP(AP_NAME, AP_PASSWORD)) {
+  if (!WiFi.mode(hotspotEnabled() ? WIFI_AP_STA : WIFI_AP) || !WiFi.softAPConfig(address, address, mask) ||
+      !WiFi.softAP(AP_NAME, net.apPassword)) {
     Serial.println("ERROR: Cannot start Wi-Fi access point; serial monitoring remains available.");
     if (!WiFi.mode(WIFI_OFF)) {
       Serial.println("ERROR: Cannot turn off Wi-Fi after access point failure.");
@@ -1650,9 +2877,16 @@ void startWifi() {
   });
   webServer.on("/api/status", HTTP_GET, handleWebStatus);
   webServer.on("/api/health", HTTP_GET, handleWebHealth);
+  webServer.on("/api/network", HTTP_GET, handleWebNetwork);
+  webServer.on("/api/update", HTTP_GET, handleWebUpdateGet);
+  webServer.on("/api/update", HTTP_POST, handleWebUpdatePost);
+  webServer.on("/api/firmware", HTTP_POST, handleFirmwareUploadDone, handleFirmwareUpload);
+  webServer.on("/api/connections", HTTP_GET, handleWebConnectionsGet);
+  webServer.on("/api/connections", HTTP_POST, handleWebConnectionsPost);
   webServer.on("/api/logs", HTTP_GET, []() { sendCsvTail(CSV_VFS_PATH, CSV_HEADER, 50); });
   webServer.on("/api/starts", HTTP_GET, []() { sendCsvTail(STARTS_VFS_PATH, STARTS_HEADER, 40); });
   webServer.on("/api/daily", HTTP_GET, []() { sendCsvTail(DAILY_VFS_PATH, DAILY_HEADER, 90); });
+  webServer.on("/api/trips", HTTP_GET, []() { sendCsvTail(TRIPS_VFS_PATH, TRIPS_HEADER, 30); });
   webServer.on("/api/live", HTTP_GET, handleWebLive);
   webServer.on("/api/clock", HTTP_POST, handleWebClock);
   webServer.on("/api/settings", HTTP_GET, handleWebSettingsGet);
@@ -1663,10 +2897,13 @@ void startWifi() {
   webServer.on("/voltages.csv", HTTP_GET, handleWebDownload);
   webServer.on("/starts.csv", HTTP_GET, []() { sendFileDownload(STARTS_PATH, STARTS_VFS_PATH, "starts.csv"); });
   webServer.on("/daily.csv", HTTP_GET, []() { sendFileDownload(DAILY_PATH, DAILY_VFS_PATH, "daily.csv"); });
+  webServer.on("/trips.csv", HTTP_GET, []() { sendFileDownload(TRIPS_PATH, TRIPS_VFS_PATH, "trips.csv"); });
   webServer.onNotFound([]() { sendWebError(404, "Not found."); });
   webServer.begin();
   wifiReady = true;
   Serial.println("Password-protected Wi-Fi CarBatteryMonitor ready: http://192.168.4.1");
+  setupMqtt();
+  startHotspot();
 }
 
 void startSampler() {
@@ -1719,7 +2956,9 @@ void setup() {
   tzset();
   openStore();
   loadConfig();
+  loadNetConfig();
   loadHealth();
+  loadTrips();
   analogReadResolution(12);
   analogSetPinAttenuation(BATTERY_PIN, ADC_11db);
   analogReadMilliVolts(BATTERY_PIN);  // initialize calibration before the sampler task uses it
@@ -1763,7 +3002,12 @@ void loop() {
     }
   }
   serviceCrankEvents();
+  serviceHotspot();
+  serviceNtp();
   serviceMonitoring();
+  serviceMqtt();
+  serviceOta();
+  serviceRestart();
   serviceStatusLed();
   serviceClockCheckpoint();
   delay(10);
