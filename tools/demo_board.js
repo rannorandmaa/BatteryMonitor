@@ -229,6 +229,22 @@
       history};
   }
 
+  // Earlier parked periods: each settles within a few hours, as a car that goes to sleep does.
+  function parkCsv(limit) {
+    const rows = [];
+    for (let i = limit; i >= 1; i--) {
+      const r = rng(i * 15485863);
+      const start = parkedSince - (i * 1.3 + between(r, 0, 0.2)) * DAY;
+      const top = between(r, 12.80, 12.90), rest = top - between(r, 0.14, 0.2), tau = between(r, 1.2, 2.2);
+      const hours = Math.round(between(r, 9, 24));
+      const hourly = [];
+      for (let h = 0; h < 24; h++) hourly.push(h < hours ? (rest + (top - rest) * Math.exp(-h / tau) - h * 0.0006).toFixed(2) : '');
+      const settled = Math.round(tau * 2.3);
+      rows.push(`${isoLocal(start)},${hours.toFixed(1)},${settled},${between(r, 0.6, 2.4).toFixed(1)},asleep,${hourly[0]},${hourly[hours - 1]},${hourly.join(';')}`);
+    }
+    return ['parked_local,parked_h,settled_h,early_mv_h,verdict,start_v,lowest_v,hourly_v', ...rows].join('\n') + '\n';
+  }
+
   function startsCsv(limit) {
     const rows = recent.slice(-limit).map(x => x.captured
       ? `${isoLocal(x.start)},captured,${x.before.toFixed(2)},${x.min.toFixed(2)},${x.belowMs},${x.after.toFixed(2)}`
@@ -368,6 +384,7 @@
       case '/api/starts': return text(startsCsv(40), 200, 'text/csv');
       case '/api/daily': return text(dailyCsv(90), 200, 'text/csv');
       case '/api/trips': return text(tripsCsv(30), 200, 'text/csv');
+      case '/api/park': return text(parkCsv(12), 200, 'text/csv');
       case '/api/live':
         live.lastPoll = Date.now();
         return json(liveResponse(url.searchParams.has('since') ? Number(url.searchParams.get('since')) : null));
@@ -431,6 +448,7 @@
       case '/starts.csv': return text(startsCsv(1000), 200, 'text/csv');
       case '/daily.csv': return text(dailyCsv(90), 200, 'text/csv');
       case '/trips.csv': return text(tripsCsv(1000), 200, 'text/csv');
+      case '/park.csv': return text(parkCsv(40), 200, 'text/csv');
       default: return text('Not found.', 404);
     }
   }

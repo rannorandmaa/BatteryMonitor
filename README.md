@@ -14,7 +14,7 @@ ESP32-C3 firmware that watches a 12 V car battery and shows the results on a pho
 - **State of health and replacement forecast.** Each month since the battery was fitted the board records the resting voltage 2 h after a drive of 20 min or more, and each parked period's drain. Two signs of ageing are scored from 100% (as new) to 0% (end of life): the resting voltage after a full charge (end: the voltage of 70% charge for the battery type) and the crank dip depth (end: 40% deeper than the first 20 starts). Health is the weaker of the two, and the forecast extends its monthly trend to 0%: "within about 6 months", "within about a year" or "not within a year". Once a month has a year-old counterpart, the trend compares the two, so winter doesn't count as ageing; before that the forecast is marked early and can't on its own say "within 6 months". Needs 3 months with 3 or more starts or full-charge rests. Home Assistant gets **State of health**, **Replacement forecast** and a **Replacement due** alert.
 - **Drain while parked.** A least-squares fit over rested readings gives millivolts lost per day, the days left until the warning level and, with the capacity set, a rough current in mA (a car whose modules have gone to sleep usually draws 20 to 50 mA). It needs at least 6 h and 12 readings.
 - **Drives.** Each charging period is logged as a drive (`trips.csv`): start, duration, highest and average charging voltage, and the resting voltage before it. The board stays awake while the engine runs (up to 3 h), so durations are accurate. A weekly summary warns when most drives are under 10 min and none reach 30 min, which usually means the battery is not getting recharged.
-- **After parking.** Hourly average voltage for 48 h after each drive. It shows when the voltage levelled off and how fast it fell 3 to 8 h after parking. Faster than 8 mV/h suggests something kept the car awake. Cold nights also lower the voltage, so treat a single warning as a hint.
+- **After parking.** Hourly average voltage for 48 h after each drive. It shows when the voltage levelled off and how fast it fell 3 to 8 h after parking. Faster than 8 mV/h suggests something kept the car awake. Cold nights also lower the voltage, so treat a single warning as a hint. Each parked period of 3 h or more is logged to `park.csv` (start, length, when it levelled off, the 3-8 h fall, asleep or awake, and the first 24 hourly averages); the Health tab lists them and draws the last 3 in grey behind the current one, so a change, such as after fitting an accessory, stands out.
 - **Charging system check.** Shows the alternator voltage on the last drive, flags undercharging and overcharging from the highest reading of each drive (AGM 13.6 to 15.5 V, EFB 13.6 to 15.3 V, flooded 13.5 to 15.2 V, lithium 13.9 to 14.8 V; smart charging such as an Audi SQ7's runs at about 15.1 V in the cold), and gives an experimental ripple estimate.
 - **Alerts.** Four problem sensors for Home Assistant, each with a reason a notification can show: low voltage (3 readings in a row below the warning level), weak crank (a captured start dipping below the weak-crank level, 8.8 V by default), parked drain (the car not going to sleep after parking, or drain twice the last parked period) and charging fault (a drive peak outside the normal range). Active alerts are also listed on the Overview tab.
 - **Daily summaries.** One row per day in `daily.csv`: min, max, average, lowest rested voltage, number of readings and number of starts.
@@ -102,6 +102,7 @@ All timestamps are in Europe/Tallinn local time with an explicit UTC offset (`+0
 | `starts.csv` | `timestamp_local,type,before_v,min_v,below_ms,after_v` |
 | `trips.csv` | `timestamp_local,type,minutes,peak_v,avg_v,before_v` (type is `drive`, or `charger` for charging over 4 h) |
 | `daily.csv` | `date,min_v,max_v,avg_v,rested_min_v,readings,starts` |
+| `park.csv` | `parked_local,parked_h,settled_h,early_mv_h,verdict,start_v,lowest_v,hourly_v` (`hourly_v`: the first 24 hourly averages, `;`-separated) |
 
 The dashboard downloads each file. The voltage download joins the rotated file and the current one.
 
@@ -110,12 +111,13 @@ The dashboard downloads each file. The voltage download joins the rotated file a
 | Method and path | Returns or does |
 | --- | --- |
 | `GET /api/status` | Current state, last reading, battery summary |
-| `GET /api/health` | State of charge, drain, charging check |
-| `GET /api/logs`, `/api/starts`, `/api/daily` | Recent rows from each CSV |
+| `GET /api/health` | State of charge, drain, charging check, drives, parking, cranking health, state of health |
+| `GET /api/logs`, `/api/starts`, `/api/daily`, `/api/trips`, `/api/park` | Recent rows from each CSV |
 | `GET /api/live?since=<seq>` | Live min/max/avg buckets |
 | `GET` / `POST /api/settings` | Read or change the monitoring settings |
 | `POST /api/clock` | Set the clock |
 | `POST /api/calibrate` | `actual=<volts>` or `reset=1` |
+| `POST /api/crank/reset` | Record a new battery fitted today |
 | `POST /api/logs/clear` | Delete all logs (`confirm=ERASE`) |
 | `POST /api/format` | Format the flash (`confirm=FORMAT`) |
 

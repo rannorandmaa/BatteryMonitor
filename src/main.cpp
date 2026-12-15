@@ -208,6 +208,10 @@ constexpr char DAILY_HEADER[] = "date,min_v,max_v,avg_v,rested_min_v,readings,st
 constexpr char TRIPS_PATH[] = "/trips.csv";
 constexpr char TRIPS_VFS_PATH[] = "/littlefs/trips.csv";
 constexpr char TRIPS_HEADER[] = "timestamp_local,type,minutes,peak_v,avg_v,before_v\n";
+constexpr char PARK_PATH[] = "/park.csv";
+constexpr char PARK_VFS_PATH[] = "/littlefs/park.csv";
+// One row per parked period of 3 h or more: hourly_v holds the first 24 hourly averages, ';'-separated.
+constexpr char PARK_HEADER[] = "parked_local,parked_h,settled_h,early_mv_h,verdict,start_v,lowest_v,hourly_v\n";
 constexpr char UTC_BACKUP_VFS_PATH[] = "/littlefs/voltages-utc.csv";
 constexpr char AP_PREFIX[] = "CarBatteryMonitor";
 constexpr char TIMEZONE_NAME[] = "Europe/Tallinn";
@@ -2517,6 +2521,48 @@ void closeTrip() {
   saveTrips();
 }
 
+// Logs the parked period that a new drive just ended, if it lasted 3 h or more.
+void logParkedPeriod(time_t now, const ParkAnalysis &park) {
+  char timestamp[32];
+  const float parkedH = (now - trips.parkStart) / 3600.0f;
+  if (!filesystemReady || trips.parkStart == 0 || parkedH < 3 || park.hours < 3 ||
+      !formatCsvTimestamp(trips.parkStart, timestamp, sizeof(timestamp))) {
+    return;
+  }
+  char hourly[24 * 6 + 1] = "";
+  size_t used = 0;
+  float first = NAN, lowest = NAN;
+  for (int h = 0; h < PARK_HOURS; ++h) {
+    if (trips.hourCount[h] == 0) {
+      if (h < 24) {
+        used += snprintf(hourly + used, sizeof(hourly) - used, h ? ";" : "");
+      }
+      continue;
+    }
+    const float v = trips.hourSum[h] / trips.hourCount[h];
+    first = std::isnan(first) ? v : first;
+    lowest = std::isnan(lowest) ? v : std::min(lowest, v);
+    if (h < 24) {
+      used += snprintf(hourly + used, sizeof(hourly) - used, "%s%.2f", h ? ";" : "", v);
+    }
+  }
+  const char *verdict = parkVerdict(park);
+  char settled[8] = "", early[12] = "";
+  if (!std::isnan(park.settledH)) {
+    snprintf(settled, sizeof(settled), "%.0f", park.settledH);
+  }
+  if (!std::isnan(park.earlyMvH)) {
+    snprintf(early, sizeof(early), "%.1f", park.earlyMvH);
+  }
+  char row[256];
+  snprintf(row, sizeof(row), "%s,%.1f,%s,%s,%s,%.2f,%.2f,%s\n", timestamp, parkedH, settled, early,
+           verdict ? (strcmp(verdict, "ok") == 0 ? "asleep" : "awake") : "", first, lowest, hourly);
+  if (appendCsvRow(PARK_VFS_PATH, PARK_HEADER, row)) {
+    Serial.print("Parked period logged: ");
+    Serial.print(row);
+  }
+}
+
 // Called with every logged reading, after the health update.
 void updateTrips(time_t now, float voltage, bool charging) {
   const time_t gap = config.sleepSeconds + config.awakeSeconds + TRIP_END_S;
@@ -2530,6 +2576,7 @@ void updateTrips(time_t now, float voltage, bool charging) {
         trips.prevSettledH = park.settledH;
         trips.prevEarlyMvH = park.earlyMvH;
       }
+      logParkedPeriod(now, park);
       trips.parkStart = 0;
       trips.open = true;
       const bool fromCrank = lastStartEpoch != 0 && now >= lastStartEpoch && now - lastStartEpoch < 180;
@@ -3884,7 +3931,7 @@ void handleWebClearLogs() {
     sendWebError(400, "Missing confirmation.");
     return;
   }
-  for (const char *path : {CSV_VFS_PATH, OLD_CSV_VFS_PATH, STARTS_VFS_PATH, DAILY_VFS_PATH, TRIPS_VFS_PATH}) {
+  for (const char *path : {CSV_VFS_PATH, OLD_CSV_VFS_PATH, STARTS_VFS_PATH, DAILY_VFS_PATH, TRIPS_VFS_PATH, PARK_VFS_PATH}) {
     if (unlink(path) != 0 && errno != ENOENT) {
       sendWebError(500, "Cannot delete a log file.");
       return;
@@ -3998,6 +4045,7 @@ void startWifi() {
   webServer.on("/api/starts", HTTP_GET, []() { sendCsvTail(STARTS_VFS_PATH, STARTS_HEADER, 40); });
   webServer.on("/api/daily", HTTP_GET, []() { sendCsvTail(DAILY_VFS_PATH, DAILY_HEADER, 90); });
   webServer.on("/api/trips", HTTP_GET, []() { sendCsvTail(TRIPS_VFS_PATH, TRIPS_HEADER, 30); });
+  webServer.on("/api/park", HTTP_GET, []() { sendCsvTail(PARK_VFS_PATH, PARK_HEADER, 20); });
   webServer.on("/api/live", HTTP_GET, handleWebLive);
   webServer.on("/api/clock", HTTP_POST, handleWebClock);
   webServer.on("/api/settings", HTTP_GET, handleWebSettingsGet);
@@ -4026,6 +4074,7 @@ void startWifi() {
   webServer.on("/starts.csv", HTTP_GET, []() { sendFileDownload(STARTS_PATH, STARTS_VFS_PATH, "starts.csv"); });
   webServer.on("/daily.csv", HTTP_GET, []() { sendFileDownload(DAILY_PATH, DAILY_VFS_PATH, "daily.csv"); });
   webServer.on("/trips.csv", HTTP_GET, []() { sendFileDownload(TRIPS_PATH, TRIPS_VFS_PATH, "trips.csv"); });
+  webServer.on("/park.csv", HTTP_GET, []() { sendFileDownload(PARK_PATH, PARK_VFS_PATH, "park.csv"); });
   webServer.onNotFound([]() { sendWebError(404, "Not found."); });
   webServer.begin();
   wifiReady = true;

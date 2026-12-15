@@ -204,6 +204,7 @@ h3 { margin: 0; font-size: var(--text-md); font-weight: 500; line-height: 1.3; }
 .drive-stats dd { margin: 0; font-family: var(--font-measured); font-size: var(--text-xl); font-variant-numeric: tabular-nums slashed-zero; color: var(--color-ink); }
 .table-num th:not(:first-child), .table-num td:not(:first-child) { text-align: right; }
 td.muted { color: var(--color-muted); font-family: var(--font-body); }
+.card .table-num td, .card .table-num th { white-space: nowrap; }
 
 /* controls */
 .btn { position: relative; display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 var(--space-md); border: var(--rule-hair) solid var(--color-rule-2); border-radius: var(--radius-pill); background: var(--color-paper-2); color: var(--color-ink); font-size: var(--text-sm); font-weight: 500; line-height: 1; white-space: nowrap; text-decoration: none; cursor: pointer; transition: background-color var(--dur-short) var(--ease-out), border-color var(--dur-short) var(--ease-out), transform var(--dur-micro) var(--ease-out); }
@@ -515,6 +516,7 @@ footer.container { padding-block: 0; }
 <section class="logs" aria-labelledby="parked-title">
 <div class="logs__head">
 <div><h2 id="parked-title">After parking</h2><p class="meta">Hourly average voltage since the engine stopped. A car that goes to sleep levels off within a few hours; one that stays awake keeps falling.</p></div>
+<div class="downloads"><a class="btn" href="/park.csv" download="park.csv">Download parked CSV</a></div>
 </div>
 <div class="logs__body">
 <figure class="chart-card">
@@ -523,6 +525,10 @@ footer.container { padding-block: 0; }
 </figure>
 <p id="parked-note" role="status"></p>
 <p id="parked-previous" class="meta"></p>
+<div class="log-scroll" id="parks-wrap" hidden>
+<table class="table-num"><thead><tr><th scope="col">Parked</th><th scope="col">For</th><th scope="col">Levelled off</th><th scope="col">Fall 3-8 h</th><th scope="col">Result</th></tr></thead><tbody id="parks"></tbody></table>
+</div>
+<p id="parks-error" class="message error" role="status"></p>
 </div>
 </section>
 <section class="logs" aria-labelledby="daily-title">
@@ -1180,7 +1186,7 @@ function emptyChart(c, text) {
 }
 
 // ---- health ----
-const healthData = {health: null, starts: [], daily: []};
+const healthData = {health: null, starts: [], daily: [], parks: []};
 function setText(id, text, tone = '') {
   const el = byId(id);
   el.textContent = text;
@@ -1293,14 +1299,24 @@ function drawParked() {
   if (!c) return;
   const p = healthData.health && healthData.health.parked;
   const points = p ? p.hours.map((v, h) => ({h, v})).filter(pt => pt.v !== null) : [];
-  if (points.length < 2) { emptyChart(c, p && p.since_s !== null ? 'The first hours after parking appear here' : 'Starts after the next drive'); return; }
-  const span = Math.max(12, p.hours.length);
-  const f = chartFrame(c, Math.min(...points.map(pt => pt.v)), Math.max(...points.map(pt => pt.v)), []);
+  // the last 3 logged parked periods, first 24 h, drawn faintly behind the current one
+  const earlier = healthData.parks.slice(-3).map(pk => pk.hourly.map((v, h) => ({h, v})).filter(pt => pt.v !== null)).filter(l => l.length >= 2);
+  if (points.length < 2 && !earlier.length) { emptyChart(c, p && p.since_s !== null ? 'The first hours after parking appear here' : 'Starts after the next drive'); return; }
+  const span = Math.max(12, p ? p.hours.length : 0, ...earlier.map(l => l[l.length - 1].h + 1));
+  const all = [...points, ...earlier.flat()].map(pt => pt.v);
+  const f = chartFrame(c, Math.min(...all), Math.max(...all), []);
   const x = h => f.pad.l + (h + 0.5) / span * f.pw;
   const ctx = c.ctx;
   // the 3 to 8 h window the check uses
   ctx.fillStyle = 'rgba(111, 179, 240, 0.08)';
   ctx.fillRect(f.pad.l + 3 / span * f.pw, f.pad.t, 6 / span * f.pw, f.ph);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = chartColors.ref;
+  for (const line of earlier) {
+    ctx.beginPath();
+    line.forEach((pt, i) => { if (i) ctx.lineTo(x(pt.h), f.y(pt.v)); else ctx.moveTo(x(pt.h), f.y(pt.v)); });
+    ctx.stroke();
+  }
   ctx.strokeStyle = chartColors.line;
   ctx.lineWidth = 1.5;
   ctx.beginPath();
@@ -1308,7 +1324,7 @@ function drawParked() {
   ctx.stroke();
   ctx.fillStyle = chartColors.line;
   points.forEach(pt => { ctx.beginPath(); ctx.arc(x(pt.h), f.y(pt.v), 2.5, 0, Math.PI * 2); ctx.fill(); });
-  if (p.settled_h !== null) {
+  if (p && points.length >= 2 && p.settled_h !== null) {
     ctx.strokeStyle = chartColors.cross;
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
@@ -1322,7 +1338,7 @@ function drawParked() {
   ctx.textAlign = 'center';
   const every = span > 24 ? 6 : span > 12 ? 3 : 2;
   for (let h = 0; h <= span; h += every) ctx.fillText(`${h} h`, Math.min(Math.max(f.pad.l + h / span * f.pw, f.pad.l + 12), f.pad.l + f.pw - 12), f.pad.t + f.ph + 8);
-  byId('parked-caption').textContent = `Hourly averages since parking${p.since_s !== null ? ` ${duration(p.since_s)} ago` : ''} · shaded: 3 to 8 h, used for the check${p.settled_h !== null ? ' · dashed: voltage levelled off' : ''}`;
+  byId('parked-caption').textContent = `Hourly averages since parking${p && p.since_s !== null ? ` ${duration(p.since_s)} ago` : ''} · shaded: 3 to 8 h, used for the check${p && p.settled_h !== null ? ' · dashed: voltage levelled off' : ''}${earlier.length ? ` · grey: the last ${earlier.length === 1 ? 'parked period' : `${earlier.length} parked periods`}` : ''}`;
 }
 // Same formula as crankScore() in main.cpp: 0-100, or null while the reference is being learned.
 function crankScore(st, k) {
@@ -1518,6 +1534,31 @@ async function refreshHealthLogs() {
     byId('drives-error').textContent = '';
   } catch (error) {
     byId('drives-error').textContent = `Unable to load drives: ${error.message}`;
+  }
+  try {
+    const rows = parseCsv(await request('/api/park'), 'parked_local,parked_h,settled_h,early_mv_h,verdict,start_v,lowest_v,hourly_v');
+    healthData.parks = rows.map(f => ({date: new Date(f[0]), parkedH: num(f[1]), settledH: num(f[2]), earlyMvH: num(f[3]),
+      verdict: f[4], hourly: (f[7] || '').split(';').map(v => v === '' ? null : Number(v))}));
+    const fragment = document.createDocumentFragment();
+    for (const pk of healthData.parks.slice().reverse()) {
+      const tr = document.createElement('tr');
+      const cells = [tallinn.format(pk.date).slice(5, 16), pk.parkedH < 48 ? `${Math.round(pk.parkedH)} h` : `${(pk.parkedH / 24).toFixed(1)} days`,
+        pk.settledH === null ? '--' : `after ${pk.settledH} h`, pk.earlyMvH === null ? '--' : `${pk.earlyMvH.toFixed(1)} mV/h`,
+        pk.verdict === 'awake' ? 'Stayed awake' : pk.verdict === 'asleep' ? 'Asleep' : '--'];
+      cells.forEach((text, i) => {
+        const td = document.createElement('td');
+        td.textContent = text;
+        if (i === 4 && pk.verdict === 'awake') td.className = 'bad';
+        tr.append(td);
+      });
+      fragment.append(tr);
+    }
+    byId('parks').replaceChildren(fragment);
+    byId('parks-wrap').hidden = !healthData.parks.length;
+    byId('parks-error').textContent = '';
+    drawParked();
+  } catch (error) {
+    byId('parks-error').textContent = `Unable to load parked periods: ${error.message}`;
   }
   try {
     const rows = parseCsv(await request('/api/daily'), 'date,min_v,max_v,avg_v,rested_min_v,readings,starts');
