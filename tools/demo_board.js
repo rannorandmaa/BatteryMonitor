@@ -92,22 +92,33 @@
   const latestReadingTime = () => readingTimes(1, Date.now())[0];
 
   // ---- sample data per endpoint ----
-  const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true};
+  const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true,
+                    battery_type: 'agm', capacity_ah: 105};
+  const profiles = {
+    agm: {label: 'AGM', low: 13.6, high: 15.5, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
+    efb: {label: 'EFB', low: 13.6, high: 15.3, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
+    flooded: {label: 'Standard (flooded)', low: 13.5, high: 15.2, rest: [11.89, 11.98, 12.06, 12.15, 12.24, 12.32, 12.40, 12.48, 12.55, 12.62, 12.68]}
+  };
+  const profile = () => profiles[settings.battery_type];
   const soc = v => {
-    const table = [[11.80, 0], [11.95, 10], [12.05, 20], [12.15, 30], [12.25, 40], [12.35, 50],
-                   [12.45, 60], [12.55, 70], [12.65, 80], [12.75, 90], [12.85, 100]];
-    if (v <= table[0][0]) return 0;
-    for (let i = 1; i < table.length; i++) {
-      if (v <= table[i][0]) {
-        const f = (v - table[i - 1][0]) / (table[i][0] - table[i - 1][0]);
-        return Math.round(table[i - 1][1] + f * (table[i][1] - table[i - 1][1]));
-      }
+    const t = profile().rest;
+    if (v <= t[0]) return 0;
+    for (let i = 1; i < t.length; i++) {
+      if (v <= t[i]) return Math.round((i - 1 + (v - t[i - 1]) / (t[i] - t[i - 1])) * 10);
     }
     return 100;
   };
+  const drainMa = vPerDay => {
+    const t = profile().rest;
+    return settings.capacity_ah ? Math.round(vPerDay / (t[10] - t[0]) * settings.capacity_ah * 1000 / 24) : null;
+  };
   function battery() {
     const v = restingVoltage(latestReadingTime());
-    return {state: 'rested', soc: soc(v), rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v};
+    const charge = soc(v);
+    return {type: settings.battery_type, type_label: profile().label, capacity_ah: settings.capacity_ah || null,
+            state: 'rested', soc: charge,
+            ah_to_full: settings.capacity_ah ? Math.round((100 - charge) / 100 * settings.capacity_ah) : null,
+            rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v};
   }
   const elapsed = () => Math.floor((Date.now() - pageStart) / 1000);
 
@@ -145,10 +156,10 @@
     return {
       battery: battery(),
       charging: {now: false, voltage_v: round(lastDrive.peak - 0.06, 2), peak_v: round(lastDrive.peak, 2), verdict: 'ok',
-                 since_s: Math.floor((now - parkedSince) / 1000), ripple_v: 0.09, noise_v: 0.06},
+                 low_v: profile().low, high_v: profile().high, since_s: Math.floor((now - parkedSince) / 1000), ripple_v: 0.09, noise_v: 0.06},
       drain: {v_per_day: 0.011, hours: Number(restedHours.toFixed(1)), points: Math.floor(restedHours * 33),
               collecting: true, previous_v_per_day: 0.013,
-              days_to_warning: Number(((v - settings.low_warn_v) / 0.011).toFixed(1)), elevated: false},
+              days_to_warning: Number(((v - settings.low_warn_v) / 0.011).toFixed(1)), ma: drainMa(0.011), elevated: false},
       drives: driveSummary(), parked: parked(),
       today: {min_v: round(t.min_v, 3), max_v: round(t.max_v, 3), avg_v: round(t.avg_v, 3),
               rested_min_v: round(t.rested_min_v, 3), readings: t.readings, starts: t.starts},
@@ -313,6 +324,8 @@
           if (form.has('low_warn_v')) settings.low_warn_v = n('low_warn_v');
           if (form.has('crank_v')) settings.crank_v = n('crank_v');
           if (form.has('deep_sleep')) settings.deep_sleep_enabled = form.get('deep_sleep') === '1';
+          if (form.has('battery_type') && profiles[form.get('battery_type')]) settings.battery_type = form.get('battery_type');
+          if (form.has('capacity_ah')) settings.capacity_ah = n('capacity_ah');
         }
         return json(settings);
       case '/api/calibrate':

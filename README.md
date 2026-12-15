@@ -7,15 +7,16 @@ ESP32-C3 firmware that watches a 12 V car battery and shows the results on a pho
 ## Features
 
 - **Voltage log.** By default the board stays awake for 60 s, takes a reading every 10 s, then sleeps for 10 minutes. Readings go to `voltages.csv` in LittleFS. The log rotates at 35% of the flash, so logging never stops for lack of space.
-- **State of charge.** Estimated from the resting voltage of an AGM battery. The battery counts as rested 2 h after the last charge.
+- **Battery type and capacity.** Choose AGM, EFB or standard flooded in Settings, and optionally the capacity in Ah from the battery label. The type picks the state-of-charge table and the normal charging range. The capacity adds a rough parked current in mA, Ah short of full, and the Home Assistant device model (for example "AGM 105 Ah").
+- **State of charge.** Estimated from the resting voltage, using the table for the chosen battery type. The battery counts as rested 2 h after the last charge.
 - **Engine start capture.** A background task samples the ADC as fast as it can. It records the voltage before each crank, the lowest voltage during it, how long it stayed below the threshold and the voltage afterwards (`starts.csv`). A start that happens while the board sleeps is logged as *inferred* when charging is detected.
-- **Drain while parked.** A least-squares fit over rested readings gives millivolts lost per day and the days left until the warning level. It needs at least 6 h and 12 readings.
+- **Drain while parked.** A least-squares fit over rested readings gives millivolts lost per day, the days left until the warning level and, with the capacity set, a rough current in mA (a car whose modules have gone to sleep usually draws 20 to 50 mA). It needs at least 6 h and 12 readings.
 - **Drives.** Each charging period is logged as a drive (`trips.csv`): start, duration, highest and average charging voltage, and the resting voltage before it. The board stays awake while the engine runs (up to 3 h), so durations are accurate. A weekly summary warns when most drives are under 10 min and none reach 30 min, which usually means the battery is not getting recharged.
 - **After parking.** Hourly average voltage for 48 h after each drive. It shows when the voltage levelled off and how fast it fell 3 to 8 h after parking. Faster than 8 mV/h suggests something kept the car awake. Cold nights also lower the voltage, so treat a single warning as a hint.
-- **Charging system check.** Shows the alternator voltage on the last drive, flags undercharging (drive peak below 13.6 V) and overcharging (above 15.5 V; tuned for an Audi SQ7 whose AGM charging runs at about 15.1 V in the cold), and gives an experimental ripple estimate.
+- **Charging system check.** Shows the alternator voltage on the last drive, flags undercharging and overcharging from the highest reading of each drive (AGM 13.6 to 15.5 V, EFB 13.6 to 15.3 V, flooded 13.5 to 15.2 V; smart charging such as an Audi SQ7's runs at about 15.1 V in the cold), and gives an experimental ripple estimate.
 - **Daily summaries.** One row per day in `daily.csv`: min, max, average, lowest rested voltage, number of readings and number of starts.
 - **Live view.** Min, max and average for every 5 ms, drawn as a chart over 5 s to 10 min. Use it to see cranking dips and load spikes. The board stays awake while the Live tab is open.
-- **Settings in the browser.** Sleep and awake times, the reading interval, the low-voltage warning, the crank threshold, calibration against a multimeter, clock setting, clearing the logs and formatting the flash.
+- **Settings in the browser.** Battery type and capacity, sleep and awake times, the reading interval, the low-voltage warning, the crank threshold, calibration against a multimeter, clock setting, clearing the logs and formatting the flash.
 
 | Health | Live |
 | --- | --- |
@@ -165,7 +166,7 @@ Tags like `v1.1.0-beta` become pre-releases, which boards ignore. Releases are b
 
 - **The clock is approximate.** There is no battery-backed RTC. After power loss, time resumes from the last checkpoint, so the time the board was unpowered is missing from the log.
 - **Starts are only captured while the board is awake.** A start during deep sleep becomes an *inferred* row without crank data.
-- **State of charge assumes an AGM battery at about 25 °C.** Flooded batteries and cold weather read lower.
+- **State of charge and the mA estimate come from voltage only.** The tables are for about 25 °C, so cold weather reads lower, and the board does not measure current. Lithium starter batteries are not supported.
 - **The ripple estimate is experimental.**
 - **Security is the Wi-Fi password.** Anyone who has it can read the logs, change the settings, erase the flash and install firmware from a file. Change the default password.
 - **A bad release can stop a board.** There is no automatic rollback. If an update fails to start, flash `firmware-full.bin` over USB.

@@ -96,12 +96,33 @@ constexpr uint32_t LIVE_TIMEOUT_MS = 5000;              // live ends 5 s after t
 constexpr uint32_t CLOCK_CHECKPOINT_INTERVAL_MS = 60000;
 constexpr time_t MIN_TIMESTAMP = 1704067200; // 2024-01-01 UTC
 // Battery health.
-// Charging limits tuned for a 2016 Audi SQ7 TDI with a 12 V AGM battery. Its energy management
-// raises the voltage in the cold (about 15.1 V logged in December) and can drop it to about
-// 13 V once the battery is full, so the verdict uses the highest reading of each drive.
 constexpr float CHARGING_VOLTAGE = 13.2f;      // at or above: engine running or charger on
-constexpr float CHARGING_LOW_VOLTAGE = 13.6f;  // drive peak below this: undercharging
-constexpr float CHARGING_HIGH_VOLTAGE = 15.5f; // drive peak above this: overcharging
+// Battery types, a setting (NVS keys "btype" and "bah"). Each has its resting voltage at
+// 0, 10 ... 100% charge (about 25 °C) and the drive-peak range of a healthy charging system.
+// Smart energy management raises the voltage in the cold (an Audi SQ7 with AGM logged about
+// 15.1 V in December) and can drop it to about 13 V once the battery is full, so the verdict
+// uses the highest reading of each drive.
+struct BatteryProfile {
+  const char *key;
+  const char *label;
+  float restV[11];
+  float chargeLow;   // drive peak below this: undercharging
+  float chargeHigh;  // drive peak above this: overcharging
+};
+constexpr BatteryProfile BATTERY_PROFILES[] = {
+    {"agm", "AGM", {11.80f, 11.95f, 12.05f, 12.15f, 12.25f, 12.35f, 12.45f, 12.55f, 12.65f, 12.75f, 12.85f},
+     13.6f, 15.5f},
+    {"efb", "EFB", {11.90f, 12.00f, 12.10f, 12.18f, 12.26f, 12.34f, 12.42f, 12.50f, 12.58f, 12.65f, 12.72f},
+     13.6f, 15.3f},
+    {"flooded", "Standard (flooded)",
+     {11.89f, 11.98f, 12.06f, 12.15f, 12.24f, 12.32f, 12.40f, 12.48f, 12.55f, 12.62f, 12.68f}, 13.5f, 15.2f},
+};
+constexpr uint8_t BATTERY_PROFILE_COUNT = sizeof(BATTERY_PROFILES) / sizeof(BATTERY_PROFILES[0]);
+constexpr uint16_t CAPACITY_MIN_AH = 20;
+constexpr uint16_t CAPACITY_MAX_AH = 250;
+uint8_t batteryType = 0;     // index into BATTERY_PROFILES; AGM by default
+uint16_t batteryAh = 0;      // 0 = not set
+const BatteryProfile &batteryProfile() { return BATTERY_PROFILES[batteryType]; }
 constexpr time_t REST_SECONDS = 2 * 3600;      // after charging, voltage settles for ~2 h
 constexpr uint32_t CRANK_MARGIN_MV = 300;      // a dip must start this far above the threshold
 constexpr uint32_t CRANK_END_MS = 300;         // dip over after this long above the threshold
@@ -633,6 +654,35 @@ bool saveDeepSleep(bool enabled) {
   return true;
 }
 
+bool capacityValid(uint32_t ah) { return ah == 0 || (ah >= CAPACITY_MIN_AH && ah <= CAPACITY_MAX_AH); }
+
+void loadBattery() {
+  uint8_t type = 0;
+  uint16_t ah = 0;
+  if (storeReady && nvs_get_u8(store, "btype", &type) == ESP_OK && type < BATTERY_PROFILE_COUNT) {
+    batteryType = type;
+  }
+  if (storeReady && nvs_get_u16(store, "bah", &ah) == ESP_OK && capacityValid(ah)) {
+    batteryAh = ah;
+  }
+}
+
+bool saveBattery(uint8_t type, uint16_t ah) {
+  esp_err_t result = nvs_set_u8(store, "btype", type);
+  if (result == ESP_OK) {
+    result = nvs_set_u16(store, "bah", ah);
+  }
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  if (result != ESP_OK) {
+    return false;
+  }
+  batteryType = type;
+  batteryAh = ah;
+  return true;
+}
+
 void loadConfig() {
   Config stored{};
   size_t length = sizeof(stored);
@@ -836,6 +886,8 @@ void printHelp() {
   Serial.println("HELP - show commands");
   Serial.printf("Car: %s. Password-protected Wi-Fi: %s; dashboard: http://192.168.4.1\n",
                 carName[0] ? carName : "(no name)", apName);
+  Serial.printf("Battery: %s, %s.\n", batteryProfile().label,
+                batteryAh ? (String(batteryAh) + " Ah").c_str() : "capacity not set");
   Serial.println("Reset to access commands. Saved clock resumes automatically after power loss.");
 }
 
@@ -1021,22 +1073,29 @@ bool isRested(time_t now) {
          (health.lastChargeEpoch == 0 || now - health.lastChargeEpoch >= REST_SECONDS);
 }
 
-// Resting voltage to charge, 12 V AGM at about 25 °C.
+// Resting voltage to charge for the chosen battery type, at about 25 °C.
 float stateOfCharge(float voltage) {
-  static const float table[][2] = {{11.80f, 0}, {11.95f, 10}, {12.05f, 20}, {12.15f, 30},
-                                   {12.25f, 40}, {12.35f, 50}, {12.45f, 60}, {12.55f, 70},
-                                   {12.65f, 80}, {12.75f, 90}, {12.85f, 100}};
-  constexpr size_t count = sizeof(table) / sizeof(table[0]);
-  if (voltage <= table[0][0]) {
+  const float *table = batteryProfile().restV;
+  if (voltage <= table[0]) {
     return 0;
   }
-  for (size_t i = 1; i < count; ++i) {
-    if (voltage <= table[i][0]) {
-      const float f = (voltage - table[i - 1][0]) / (table[i][0] - table[i - 1][0]);
-      return table[i - 1][1] + f * (table[i][1] - table[i - 1][1]);
+  for (size_t i = 1; i < 11; ++i) {
+    if (voltage <= table[i]) {
+      return (i - 1 + (voltage - table[i - 1]) / (table[i] - table[i - 1])) * 10.0f;
     }
   }
   return 100;
+}
+
+// Rough parked current from the drain rate (V/day) and the capacity: the voltage-to-charge
+// slope of the battery type turns volts into Ah. NAN without a capacity or a drain rate.
+float drainMilliamps(float voltsPerDay) {
+  const float *table = batteryProfile().restV;
+  if (batteryAh == 0 || std::isnan(voltsPerDay)) {
+    return NAN;
+  }
+  const float fractionPerDay = std::max(0.0f, voltsPerDay) / (table[10] - table[0]);
+  return fractionPerDay * batteryAh * 1000.0f / 24.0f;
 }
 
 // V/day lost while parked (positive = falling); NAN until enough data.
@@ -1233,16 +1292,30 @@ void appendBatteryJson(String &body) {
   const time_t now = time(nullptr);
   const char *state = batteryState(now);
   String soc = "null";
+  String toFull = "null";
   String restRemaining = "null";
   if (strcmp(state, "settling") == 0) {
     restRemaining = String(static_cast<long>(health.lastChargeEpoch + REST_SECONDS - now));
   } else if (strcmp(state, "rested") == 0) {
-    soc = String(stateOfCharge(lastVoltage), 0);
+    const float charge = stateOfCharge(lastVoltage);
+    soc = String(charge, 0);
+    if (batteryAh) {
+      toFull = String((100.0f - charge) / 100.0f * batteryAh, 0);
+    }
   }
-  body += "\"battery\":{\"state\":\"";
+  const BatteryProfile &profile = batteryProfile();
+  body += "\"battery\":{\"type\":\"";
+  body += profile.key;
+  body += "\",\"type_label\":\"";
+  body += profile.label;
+  body += "\",\"capacity_ah\":";
+  body += batteryAh ? String(batteryAh) : String("null");
+  body += ",\"state\":\"";
   body += state;
   body += "\",\"soc\":";
   body += soc;
+  body += ",\"ah_to_full\":";
+  body += toFull;
   body += ",\"rest_remaining_s\":";
   body += restRemaining;
   body += ",\"low_warning\":";
@@ -1354,6 +1427,7 @@ RTC_DATA_ATTR float lastStartBefore = NAN;
 RTC_DATA_ATTR float lastStartMin = NAN;
 RTC_DATA_ATTR float lastStartAfter = NAN;
 bool mqttStatePending = false;
+bool mqttDiscoveryPending = false;  // battery changed: announce the new device model
 
 void recordLastStart(time_t when, float before, float min, float after) {
   lastStartEpoch = when;
@@ -1398,6 +1472,7 @@ void publishDiscovery() {
       {"sensor", "soc", "State of charge", "%", "battery", "measurement", nullptr, false},
       {"sensor", "charge_peak", "Charging voltage (drive peak)", "V", "voltage", "measurement", nullptr, false},
       {"sensor", "drain", "Parked drain", "mV/d", nullptr, "measurement", "mdi:battery-arrow-down", false},
+      {"sensor", "drain_ma", "Parked current (estimate)", "mA", "current", "measurement", nullptr, false},
       {"sensor", "today_min", "Lowest today", "V", "voltage", "measurement", nullptr, false},
       {"sensor", "today_max", "Highest today", "V", "voltage", "measurement", nullptr, false},
       {"sensor", "starts_today", "Starts today", nullptr, nullptr, "measurement", "mdi:engine", false},
@@ -1422,6 +1497,13 @@ void publishDiscovery() {
       *p = '_';
     }
   }
+  // Device model names the battery, e.g. "AGM 105 Ah".
+  char model[48];
+  if (batteryAh) {
+    snprintf(model, sizeof(model), "%s %u Ah", batteryProfile().label, batteryAh);
+  } else {
+    snprintf(model, sizeof(model), "%s battery", batteryProfile().label);
+  }
   char topic[128];
   char payload[768];
   for (const Entity &e : entities) {
@@ -1444,8 +1526,8 @@ void publishDiscovery() {
     if (e.diagnostic) n += snprintf(payload + n, sizeof(payload) - n, ",\"entity_category\":\"diagnostic\"");
     n += snprintf(payload + n, sizeof(payload) - n,
                   ",\"device\":{\"identifiers\":[\"%s\"],\"name\":\"%s battery\","
-                  "\"manufacturer\":\"DIY\",\"model\":\"ESP32-C3 battery monitor\"}}",
-                  deviceId, carName[0] ? carName : "Car");
+                  "\"manufacturer\":\"DIY ESP32-C3 monitor\",\"model\":\"%s\"}}",
+                  deviceId, carName[0] ? carName : "Car", model);
     if (n >= static_cast<int>(sizeof(payload)) || !mqtt.publish(topic, payload, true)) {
       Serial.printf("ERROR: MQTT discovery for %s failed.\n", e.key);
     }
@@ -1466,6 +1548,7 @@ void publishState() {
   appendJsonField(body, "soc", strcmp(state, "rested") == 0 ? String(stateOfCharge(lastVoltage), 0) : String("null"));
   appendJsonField(body, "charge_peak", jsonNumber(health.chargeVoltage, 2));
   appendJsonField(body, "drain", std::isnan(drain) ? String("null") : String(drain * 1000.0f, 0));
+  appendJsonField(body, "drain_ma", jsonNumber(drainMilliamps(drain), 0));
   appendJsonField(body, "today_min", jsonNumber(health.dayMin, 3));
   appendJsonField(body, "today_max", jsonNumber(health.dayMax, 3));
   appendJsonField(body, "starts_today", String(health.dayStarts));
@@ -1506,9 +1589,14 @@ void serviceMqtt() {
     Serial.println("MQTT connected.");
     mqtt.publish(statusTopic, "online", true);
     publishDiscovery();
+    mqttDiscoveryPending = false;
     mqttStatePending = true;
   }
   mqtt.loop();
+  if (mqttDiscoveryPending) {
+    publishDiscovery();
+    mqttDiscoveryPending = false;
+  }
   if (mqttStatePending) {
     publishState();
   }
@@ -2627,8 +2715,8 @@ void handleWebHealth() {
   const float chargeV = chargingNow ? lastVoltage : health.chargeVoltage;
   const float peakV = health.chargeVoltage;
   const char *verdict = std::isnan(peakV) ? nullptr :
-                        peakV < CHARGING_LOW_VOLTAGE ? "low" :
-                        peakV > CHARGING_HIGH_VOLTAGE ? "high" : "ok";
+                        peakV < batteryProfile().chargeLow ? "low" :
+                        peakV > batteryProfile().chargeHigh ? "high" : "ok";
   body += ",\"charging\":{\"now\":";
   body += chargingNow ? "true" : "false";
   body += ",\"voltage_v\":";
@@ -2637,6 +2725,10 @@ void handleWebHealth() {
   body += jsonNumber(peakV, 2);
   body += ",\"verdict\":";
   body += verdict ? String("\"") + verdict + "\"" : String("null");
+  body += ",\"low_v\":";
+  body += String(batteryProfile().chargeLow, 1);
+  body += ",\"high_v\":";
+  body += String(batteryProfile().chargeHigh, 1);
   body += ",\"since_s\":";
   body += health.lastChargeEpoch && clockReady() ? String(static_cast<long>(now - health.lastChargeEpoch))
                                                  : String("null");
@@ -2661,6 +2753,8 @@ void handleWebHealth() {
   }
   body += ",\"days_to_warning\":";
   body += jsonNumber(days, 1);
+  body += ",\"ma\":";
+  body += jsonNumber(drainMilliamps(drain), 0);
   const bool elevated = !std::isnan(drain) && !std::isnan(health.previousDrain) && drain > 0.05f &&
                         drain > health.previousDrain * 2 && drain > health.previousDrain + 0.03f;
   body += ",\"elevated\":";
@@ -2852,6 +2946,10 @@ void appendSettingsJson(String &body) {
   body += String(config.calibrationPpm / 1000000.0f, 4);
   body += ",\"deep_sleep_enabled\":";
   body += deepSleepEnabled ? "true" : "false";
+  body += ",\"battery_type\":\"";
+  body += batteryProfile().key;
+  body += "\",\"capacity_ah\":";
+  body += String(batteryAh);
   body += '}';
 }
 
@@ -2896,6 +2994,26 @@ void handleWebSettingsPost() {
                       "shorter than awake, warning 11.0-12.6 V, crank threshold 8.0-12.5 V.");
     return;
   }
+  uint8_t nextType = batteryType;
+  if (webServer.hasArg("battery_type")) {
+    const String key = webServer.arg("battery_type");
+    nextType = BATTERY_PROFILE_COUNT;
+    for (uint8_t i = 0; i < BATTERY_PROFILE_COUNT; ++i) {
+      if (key == BATTERY_PROFILES[i].key) {
+        nextType = i;
+      }
+    }
+    if (nextType == BATTERY_PROFILE_COUNT) {
+      sendWebError(400, "Unknown battery type.");
+      return;
+    }
+  }
+  uint16_t nextAh = batteryAh;
+  field("capacity_ah", 1, nextAh);
+  if (!ok || !capacityValid(nextAh)) {
+    sendWebError(400, "Capacity must be 20-250 Ah, or empty if unknown.");
+    return;
+  }
   const bool sleepGiven = webServer.hasArg("deep_sleep");
   const bool nextSleep = webServer.arg("deep_sleep") == "1";
   const Config previous = config;
@@ -2915,6 +3033,15 @@ void handleWebSettingsPost() {
       simulatedSleepActive = false;  // end an idle period; sleep after the next cycle
     }
     Serial.printf("Deep sleep %s.\n", nextSleep ? "on" : "off");
+  }
+  if (nextType != batteryType || nextAh != batteryAh) {
+    if (!saveBattery(nextType, nextAh)) {
+      sendWebError(500, "Cannot save the battery type.");
+      return;
+    }
+    mqttDiscoveryPending = true;
+    mqttStatePending = true;
+    Serial.printf("Battery: %s, %u Ah.\n", batteryProfile().label, batteryAh);
   }
   Serial.println("Settings saved from Wi-Fi.");
   handleWebSettingsGet();
@@ -3166,6 +3293,7 @@ void setup() {
   loadCarName();
   loadOtaInterval();
   loadDeepSleep();
+  loadBattery();
   loadHealth();
   loadTrips();
   analogReadResolution(12);

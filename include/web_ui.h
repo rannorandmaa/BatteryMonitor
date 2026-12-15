@@ -176,7 +176,8 @@ h3 { margin: 0; font-size: var(--text-md); font-weight: 500; line-height: 1.3; }
 .field { display: inline-flex; align-items: center; gap: var(--space-xs); color: var(--color-muted); font-size: var(--text-sm); }
 .field span { min-width: 2em; }
 .field input { width: 7rem; min-height: 40px; padding: 0 var(--space-sm); border: var(--rule-hair) solid var(--color-rule-2); border-radius: var(--radius-pill); background: var(--color-paper); color: var(--color-ink); font: inherit; font-family: var(--font-measured); font-variant-numeric: tabular-nums; text-align: right; }
-.field input:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 1px; border-color: transparent; }
+.field select { min-height: 40px; padding: 0 var(--space-sm); border: var(--rule-hair) solid var(--color-rule-2); border-radius: var(--radius-pill); background: var(--color-paper); color: var(--color-ink); font: inherit; }
+.field select:focus-visible, .field input:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 1px; border-color: transparent; }
 .form .btn { justify-self: start; margin-top: var(--space-xs); }
 .form--inline { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
 .form--inline .btn { margin-top: 0; }
@@ -385,6 +386,18 @@ footer.container { padding-block: 0; }
 </div>
 <p id="storage-message" class="message" role="status"></p>
 </section>
+<section class="card" aria-labelledby="battery-title">
+<h3 id="battery-title">Battery</h3>
+<form id="battery-form" class="form" novalidate>
+<label for="set-battery-type">Type<span class="field"><select id="set-battery-type" name="battery_type">
+<option value="agm">AGM</option><option value="efb">EFB</option><option value="flooded">Standard (flooded)</option>
+</select></span></label>
+<label for="set-capacity">Capacity<span class="field"><input id="set-capacity" name="capacity_ah" type="number" min="20" max="250" step="1" inputmode="numeric" placeholder="unknown"><span>Ah</span></span></label>
+<button id="battery-save" class="btn btn--primary" type="submit">Save battery</button>
+</form>
+<p id="battery-message" class="message" role="status"></p>
+<p class="meta">Printed on the battery label, e.g. "AGM 105Ah". The type sets the charge table and the normal charging range; the capacity turns the parked drain into an estimate in mA.</p>
+</section>
 <section class="card" aria-labelledby="monitor-title">
 <h3 id="monitor-title">Monitoring</h3>
 <form id="settings-form" class="form" novalidate>
@@ -421,7 +434,7 @@ footer.container { padding-block: 0; }
 <dl class="card__figure"><dt id="soc-label">From resting voltage</dt><dd id="soc-value" class="figure-lg">--</dd></dl>
 <div class="storage-meter" aria-hidden="true"><span id="soc-bar"></span></div>
 <p id="soc-note">Loading</p>
-<p class="meta">Guide values for an AGM battery at about 25 °C. Cold weather reads a little lower.</p>
+<p id="soc-meta" class="meta">Guide values for the chosen battery type at about 25 °C. Cold weather reads a little lower.</p>
 </section>
 <section class="card" aria-labelledby="drain-title">
 <h3 id="drain-title">Drain while parked</h3>
@@ -1147,7 +1160,8 @@ function renderHealth() {
   if (b.state === 'rested' && b.soc !== null) {
     setText('soc-value', `${b.soc}%`, b.soc < 50 ? 'bad' : b.soc < 75 ? 'caution' : 'good');
     byId('soc-bar').style.width = `${b.soc}%`;
-    setText('soc-note', b.low_warning ? `Below the ${b.low_warn_v.toFixed(2)} V warning level. Charge the battery soon.` : 'Resting voltage, engine off for at least 2 h', b.low_warning ? 'bad' : '');
+    const toFull = b.ah_to_full ? ` About ${b.ah_to_full} Ah short of full.` : '';
+    setText('soc-note', (b.low_warning ? `Below the ${b.low_warn_v.toFixed(2)} V warning level. Charge the battery soon.` : 'Resting voltage, engine off for at least 2 h.') + toFull, b.low_warning ? 'bad' : '');
   } else {
     setText('soc-value', '--');
     byId('soc-bar').style.width = '0';
@@ -1155,6 +1169,7 @@ function renderHealth() {
       : b.state === 'settling' ? `Surface charge is settling; a reliable reading in ${duration(b.rest_remaining_s)}.`
       : 'Waiting for a reading');
   }
+  byId('soc-meta').textContent = `Guide values for ${b.type === 'flooded' ? 'a standard flooded' : `an ${b.type_label}`} battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''} at about 25 °C. Cold weather reads a little lower.`;
   // drain
   const d = h.drain;
   if (d.v_per_day !== null) {
@@ -1162,6 +1177,9 @@ function renderHealth() {
     setText('drain-value', `${mv} mV/day`, d.elevated ? 'bad' : '');
     const notes = [];
     if (d.elevated) notes.push('Faster than the previous parked period. Something may be left on, or a module is not sleeping.');
+    if (d.ma !== null && d.ma !== undefined) {
+      notes.push(`Roughly ${d.ma} mA drawn while parked${d.ma > 100 ? ', more than the 20 to 50 mA of a car whose modules have gone to sleep' : ''}.`);
+    } else if (!b.capacity_ah) notes.push('Set the battery capacity in Settings to see this in mA.');
     if (d.days_to_warning !== null) notes.push(`About ${Math.round(d.days_to_warning)} days until the ${b.low_warn_v.toFixed(2)} V warning level at this rate.`);
     else if (mv <= 2) notes.push('No measurable drain.');
     notes.push(`Fitted over ${d.hours} h of rested readings.`);
@@ -1184,9 +1202,9 @@ function renderHealth() {
     byId('charge-label').textContent = c.now ? 'Engine running now'
       : c.since_s !== null ? `Last drive, ${duration(c.since_s)} ago` : 'Last drive';
     setText('charge-note', peak + {
-      ok: 'Normal charging voltage (highest reading 13.6 to 15.5 V; cold weather raises it).',
-      low: 'Low. The charging system never reached 13.6 V; it may not be charging fully.',
-      high: 'High. Above 15.5 V a regulator fault can overcharge and damage the battery.'
+      ok: `Normal charging voltage (highest reading ${c.low_v.toFixed(1)} to ${c.high_v.toFixed(1)} V; cold weather raises it).`,
+      low: `Low. The charging system never reached ${c.low_v.toFixed(1)} V; it may not be charging fully.`,
+      high: `High. Above ${c.high_v.toFixed(1)} V a regulator fault can overcharge and damage the battery.`
     }[c.verdict], c.verdict === 'ok' ? '' : 'bad');
   } else {
     setText('charge-value', '--');
@@ -1671,6 +1689,9 @@ async function loadSettings() {
     form.crank_v.value = cfg.crank_v.toFixed(1);
     form.deep_sleep.checked = cfg.deep_sleep_enabled;
     deepSleepNote();
+    const bform = byId('battery-form');
+    bform.battery_type.value = cfg.battery_type;
+    bform.capacity_ah.value = cfg.capacity_ah || '';
     byId('cal-factor').textContent = cfg.calibration.toFixed(4);
   } catch (error) {
     byId('settings-message').className = 'message error';
@@ -1714,6 +1735,19 @@ byId('settings-form').addEventListener('submit', event => {
     measure_s: form.measure_s.value, low_warn_v: form.low_warn_v.value, crank_v: form.crank_v.value,
     deep_sleep: form.deep_sleep.checked ? '1' : '0'
   }, () => 'Settings saved. New timing applies from the next cycle.');
+});
+byId('battery-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.target;
+  const ah = form.capacity_ah.value.trim();
+  if (ah && !(Number(ah) >= 20 && Number(ah) <= 250)) {
+    byId('battery-message').className = 'message error';
+    byId('battery-message').textContent = 'Capacity must be 20 to 250 Ah, or empty if unknown.';
+    return;
+  }
+  postForm(byId('battery-save'), byId('battery-message'), '/api/settings',
+    {battery_type: form.battery_type.value, capacity_ah: ah || '0'},
+    cfg => `Saved: ${form.battery_type.selectedOptions[0].text}${cfg.capacity_ah ? `, ${cfg.capacity_ah} Ah` : ''}.`);
 });
 byId('cal-form').addEventListener('submit', event => {
   event.preventDefault();
