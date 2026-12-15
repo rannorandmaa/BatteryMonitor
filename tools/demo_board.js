@@ -165,7 +165,7 @@
       drives: driveSummary(), parked: parked(),
       today: {min_v: round(t.min_v, 3), max_v: round(t.max_v, 3), avg_v: round(t.avg_v, 3),
               rested_min_v: round(t.rested_min_v, 3), readings: t.readings, starts: t.starts},
-      crank_v: settings.crank_v
+      crank: crankStats(), crank_v: settings.crank_v
     };
   }
 
@@ -173,6 +173,39 @@
     const rows = readingTimes(50, Date.now()).reverse()
       .map(t => `${isoLocal(t)},${restingVoltage(t).toFixed(3)}`);
     return ['timestamp_local,voltage_v', ...rows].join('\n') + '\n';
+  }
+
+  // Cranking health: a reference like a healthy battery's first 20 starts, scored like the board does.
+  function crankStats() {
+    const k = {ref_starts: 20, ref_size: 20, ref_min: 5, ref_drop_v: 2.45, ref_below_ms: 720,
+               charging_v: settings.battery_type === 'lifepo4' ? 13.7 : 13.2, weak_v: settings.weak_crank_v};
+    const score = x => {
+      const clamp = (v, max) => Math.min(max, Math.max(0, v));
+      let sc = 100 - clamp((x.before - x.min - 2.45) / 2.45 * 100, 40) - clamp((x.belowMs - 720) / 720 * 10, 20);
+      if (x.min < k.weak_v) sc = Math.min(sc, 35);
+      return Math.round(Math.max(0, sc));
+    };
+    const captured = recent.filter(x => x.captured);
+    const scores = captured.slice(-5).map(score).sort((a, b) => a - b);
+    k.score = scores.length ? scores[Math.floor(scores.length / 2)] : null;
+    k.grade = k.score === null ? null : k.score >= 70 ? 'good' : k.score >= 40 ? 'weak' : 'replace';
+    const byMonth = new Map();
+    for (let back = 5; back >= 1; back--) {  // earlier months, before this demo's recent starts
+      const d = new Date(Date.now() - back * 30 * DAY - 31 * DAY);
+      const r = rng(back * 7919);
+      byMonth.set(dateLocal(d.getTime()).slice(0, 7), {starts: Math.round(between(r, 18, 34)),
+        avg_drop_v: between(r, 2.36, 2.44), min_v: between(r, 9.95, 10.1), avg_score: Math.round(between(r, 94, 99))});
+    }
+    for (const x of captured) {
+      const key = dateLocal(x.start).slice(0, 7);
+      const m = byMonth.get(key) || {starts: 0, drop: 0, min_v: 99, total: 0};
+      if (m.avg_score !== undefined && m.drop === undefined) continue;
+      m.starts += 1; m.drop += x.before - x.min; m.min_v = Math.min(m.min_v, x.min); m.total += score(x);
+      byMonth.set(key, m);
+    }
+    k.months = [...byMonth.entries()].sort().map(([month, m]) => m.drop === undefined ? {month, ...m}
+      : {month, starts: m.starts, avg_drop_v: m.drop / m.starts, min_v: m.min_v, avg_score: Math.round(m.total / m.starts)});
+    return k;
   }
 
   function startsCsv(limit) {
@@ -364,6 +397,7 @@
                      online: true, latest: 'v1.0.0', newer: false, checked_s: Math.floor((Date.now() - firmware.checkedAt) / 1000),
                      status: 'up_to_date', message: ''});
       case '/api/firmware': return text('Not available in the demo: there is no board to update.', 403);
+      case '/api/crank/reset': return text('Not available in the demo: it keeps its sample history.', 403);
       case '/api/connections':
         if (method === 'POST') return text('Not available in the demo: the sample board keeps its connections.', 403);
         return json({car_name: 'Demo car', ap_name: 'CarBatteryMonitor-demo-car', ap_password_default: false, hotspot_ssid: 'Car hotspot',

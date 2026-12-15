@@ -394,6 +394,7 @@ footer.container { padding-block: 0; }
 </select></span></label>
 <label for="set-capacity">Capacity<span class="field"><input id="set-capacity" name="capacity_ah" type="number" min="2" max="250" step="1" inputmode="numeric" placeholder="unknown"><span>Ah</span></span></label>
 <button id="battery-save" class="btn btn--primary" type="submit">Save battery</button>
+<button id="crank-reset" class="btn" type="button">New battery fitted</button>
 </form>
 <p id="battery-message" class="message" role="status"></p>
 <p class="meta">Printed on the battery label, e.g. "AGM 105Ah". A label in Wh: divide by 12.8 for lithium (51.2 Wh is 4 Ah). The type sets the charge table, the normal charging range and the default warning and crank levels; the capacity turns the parked drain into an estimate in mA.</p>
@@ -449,6 +450,16 @@ footer.container { padding-block: 0; }
 <p id="charge-note">Loading</p>
 <p id="ripple-note" class="meta"></p>
 </section>
+<section class="card" aria-labelledby="crank-title">
+<h3 id="crank-title">Cranking health</h3>
+<dl class="card__figure"><dt>Recent starts against this battery's own</dt><dd id="crank-value" class="figure-lg">--</dd></dl>
+<p id="crank-note">Loading</p>
+<p id="crank-trend"></p>
+<div class="log-scroll" id="crank-months-wrap" hidden>
+<table class="table-num"><thead><tr><th scope="col">Month</th><th scope="col">Starts</th><th scope="col">Avg dip</th><th scope="col">Lowest</th><th scope="col">Score</th></tr></thead><tbody id="crank-months"></tbody></table>
+</div>
+<p class="meta">Each captured start is scored 0 to 100 against this battery's first 20: how deep and how long the voltage dipped and how fast it came back. Cold weather deepens dips, so compare the same months year to year.</p>
+</section>
 </div>
 <p id="health-error" class="message error" role="status"></p>
 <section class="logs" aria-labelledby="starts-title">
@@ -459,10 +470,10 @@ footer.container { padding-block: 0; }
 <div class="logs__body">
 <figure class="chart-card">
 <canvas id="starts-canvas" role="img" aria-label="Crank dips: each bar runs from the voltage before the start down to the lowest voltage while cranking"></canvas>
-<figcaption id="starts-caption" class="meta">Each bar: voltage before the start down to the lowest while cranking · dashed: crank threshold and 9.6 V, below which a battery is weak</figcaption>
+<figcaption id="starts-caption" class="meta">Each bar: voltage before the start down to the lowest while cranking · dashed: crank threshold and the weak crank alert level</figcaption>
 </figure>
 <div class="log-scroll">
-<table class="table-num"><thead><tr><th scope="col">Date and time</th><th scope="col">Before<span class="narrow-only">&nbsp;V</span></th><th scope="col">Lowest<span class="narrow-only">&nbsp;V</span></th><th scope="col">Below<span class="wide-only"> threshold</span><span class="narrow-only">&nbsp;s</span></th><th scope="col">After<span class="wide-only"> 6 s</span><span class="narrow-only">&nbsp;V</span></th></tr></thead><tbody id="starts"></tbody></table>
+<table class="table-num"><thead><tr><th scope="col">Date and time</th><th scope="col">Before<span class="narrow-only">&nbsp;V</span></th><th scope="col">Lowest<span class="narrow-only">&nbsp;V</span></th><th scope="col">Below<span class="wide-only"> threshold</span><span class="narrow-only">&nbsp;s</span></th><th scope="col">After<span class="wide-only"> 6 s</span><span class="narrow-only">&nbsp;V</span></th><th scope="col">Score</th></tr></thead><tbody id="starts"></tbody></table>
 <p id="starts-empty" class="meta">Loading starts…</p>
 </div>
 <p id="starts-error" class="message error" role="status"></p>
@@ -1299,11 +1310,92 @@ function drawParked() {
   for (let h = 0; h <= span; h += every) ctx.fillText(`${h} h`, Math.min(Math.max(f.pad.l + h / span * f.pw, f.pad.l + 12), f.pad.l + f.pw - 12), f.pad.t + f.ph + 8);
   byId('parked-caption').textContent = `Hourly averages since parking${p.since_s !== null ? ` ${duration(p.since_s)} ago` : ''} · shaded: 3 to 8 h, used for the check${p.settled_h !== null ? ' · dashed: voltage levelled off' : ''}`;
 }
+// Same formula as crankScore() in main.cpp: 0-100, or null while the reference is being learned.
+function crankScore(st, k) {
+  if (!k || k.ref_starts < k.ref_min || st.before === null || st.min === null) return null;
+  const clamp = (x, max) => Math.min(max, Math.max(0, x));
+  const refDrop = Math.max(0.3, k.ref_drop_v), refBelow = Math.max(200, k.ref_below_ms);
+  let score = 100;
+  score -= clamp((st.before - st.min - refDrop) / refDrop * 100, 40);
+  score -= clamp(((st.below ?? 0) - refBelow) / refBelow * 10, 20);
+  if (st.after !== null && st.after < k.charging_v) score -= clamp((st.before - st.after - 0.1) * 50, 20);
+  if (st.min < k.weak_v) score = Math.min(score, 35);
+  return Math.round(Math.max(0, score));
+}
+const weakCrankV = () => healthData.health && healthData.health.crank ? healthData.health.crank.weak_v : 8.8;
+const CRANK_GRADES = {good: ['Good', 'good'], weak: ['Weak', 'caution'], replace: ['Replace soon', 'bad']};
+function renderCrank(k) {
+  if (!k) return;
+  const monthName = ym => new Intl.DateTimeFormat('en-GB', {month: 'short', year: 'numeric'}).format(new Date(`${ym}-15`));
+  if (k.grade) {
+    const [label, tone] = CRANK_GRADES[k.grade];
+    setText('crank-value', `${label} · ${k.score}`, tone);
+    setText('crank-note', `Median of the last 5 scored starts. Reference: a ${k.ref_drop_v.toFixed(2)} V dip for ${(k.ref_below_ms / 1000).toFixed(1)} s${k.ref_starts < k.ref_size ? `, still learning (${k.ref_starts} of ${k.ref_size} starts)` : ''}.`,
+      k.grade === 'replace' ? 'bad' : '');
+  } else {
+    setText('crank-value', 'Learning');
+    setText('crank-note', `Scores start after ${k.ref_min} captured starts; ${k.ref_starts} so far.`);
+  }
+  const months = k.months.filter(m => m.starts >= 3);
+  let trend = '';
+  if (months.length >= 2) {
+    const first = months[0], last = months[months.length - 1];
+    const diff = last.avg_drop_v - first.avg_drop_v;
+    trend = Math.abs(diff) < 0.15 ? `Dips are about as deep as in ${monthName(first.month)}.`
+      : `Dips are ${Math.abs(diff).toFixed(2)} V ${diff > 0 ? 'deeper' : 'shallower'} than in ${monthName(first.month)}${diff > 0 ? '. If the weather was similar, the battery is ageing.' : '.'}`;
+    setText('crank-trend', trend, diff >= 0.3 ? 'caution' : '');
+  } else {
+    setText('crank-trend', 'A trend appears once two months have at least 3 captured starts each.');
+  }
+  const body = document.createDocumentFragment();
+  for (const m of k.months.slice().reverse()) {
+    const tr = document.createElement('tr');
+    for (const text of [monthName(m.month), m.starts, `${m.avg_drop_v.toFixed(2)} V`, `${m.min_v.toFixed(2)} V`, m.avg_score ?? '--']) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+  byId('crank-months').replaceChildren(body);
+  byId('crank-months-wrap').hidden = !k.months.length;
+}
+function renderStartsTable() {
+  const fragment = document.createDocumentFragment();
+  for (const start of healthData.starts.slice().reverse().slice(0, 20)) {
+    const tr = document.createElement('tr');
+    // [text, unit]: on narrow screens the unit moves to the column header
+    const cells = [[tallinn.format(start.date), ''],
+      start.before === null ? ['--', ''] : [start.before.toFixed(2), 'V'],
+      start.min === null ? ['not captured', ''] : [start.min.toFixed(2), 'V'],
+      start.below === null ? ['--', ''] : [(start.below / 1000).toFixed(2), 's'],
+      start.after === null ? ['--', ''] : [start.after.toFixed(2), 'V'],
+      [crankScore(start, healthData.health && healthData.health.crank) ?? '--', '']];
+    cells.forEach(([text, unit], i) => {
+      const td = document.createElement('td');
+      td.textContent = text;
+      if (unit) {
+        const span = document.createElement('span');
+        span.className = 'wide-only';
+        span.textContent = `\u00a0${unit}`;
+        td.append(span);
+      }
+      if (i === 2 && start.min === null) td.className = 'muted';
+      if (i === 2 && start.min !== null && start.min < weakCrankV()) td.className = 'bad';
+      if (i === 5 && typeof text === 'number') td.className = text >= 70 ? '' : text >= 40 ? 'caution' : 'bad';
+      tr.append(td);
+    });
+    fragment.append(tr);
+  }
+  byId('starts').replaceChildren(fragment);
+}
 async function refreshHealth() {
   try {
     healthData.health = JSON.parse(await request('/api/health'));
     byId('health-error').textContent = '';
     renderHealth();
+    renderCrank(healthData.health.crank);
+    renderStartsTable();
   } catch (error) {
     byId('health-error').textContent = `Unable to load battery health: ${error.message}`;
   }
@@ -1312,31 +1404,7 @@ async function refreshHealthLogs() {
   try {
     const rows = parseCsv(await request('/api/starts'), 'timestamp_local,type,before_v,min_v,below_ms,after_v');
     healthData.starts = rows.map(f => ({date: new Date(f[0]), type: f[1], before: num(f[2]), min: num(f[3]), below: num(f[4]), after: num(f[5])}));
-    const fragment = document.createDocumentFragment();
-    for (const start of healthData.starts.slice().reverse().slice(0, 20)) {
-      const tr = document.createElement('tr');
-      // [text, unit]: on narrow screens the unit moves to the column header
-      const cells = [[tallinn.format(start.date), ''],
-        start.before === null ? ['--', ''] : [start.before.toFixed(2), 'V'],
-        start.min === null ? ['not captured', ''] : [start.min.toFixed(2), 'V'],
-        start.below === null ? ['--', ''] : [(start.below / 1000).toFixed(2), 's'],
-        start.after === null ? ['--', ''] : [start.after.toFixed(2), 'V']];
-      cells.forEach(([text, unit], i) => {
-        const td = document.createElement('td');
-        td.textContent = text;
-        if (unit) {
-          const span = document.createElement('span');
-          span.className = 'wide-only';
-          span.textContent = `\u00a0${unit}`;
-          td.append(span);
-        }
-        if (i === 2 && start.min === null) td.className = 'muted';
-        if (i === 2 && start.min !== null && start.min < 9.6) td.className = 'bad';
-        tr.append(td);
-      });
-      fragment.append(tr);
-    }
-    byId('starts').replaceChildren(fragment);
+    renderStartsTable();
     byId('starts-empty').hidden = healthData.starts.length > 0;
     byId('starts-empty').textContent = 'No engine starts recorded yet.';
     const captured = healthData.starts.filter(st => st.min !== null).length;
@@ -1402,7 +1470,8 @@ function drawStarts() {
   if (!items.length) { emptyChart(c, 'Captured cranks appear here'); return; }
   const crank = healthData.health ? healthData.health.crank_v : 11.5;
   const lo = Math.min(...items.map(st => st.min)), hi = Math.max(...items.map(st => st.before ?? st.min));
-  const f = chartFrame(c, Math.min(lo, 9.6), Math.max(hi, crank), [{v: crank, label: `${crank.toFixed(1)} V threshold`}, {v: 9.6, label: '9.6 V weak'}]);
+  const weak = weakCrankV();
+  const f = chartFrame(c, Math.min(lo, weak), Math.max(hi, crank), [{v: crank, label: `${crank.toFixed(1)} V threshold`}, {v: weak, label: `${weak.toFixed(1)} V weak`}]);
   const slot = f.pw / Math.max(items.length, 8);
   const ctx = c.ctx;
   items.forEach((st, i) => {
@@ -1410,7 +1479,7 @@ function drawStarts() {
     const top = f.y(st.before ?? st.min), bottom = f.y(st.min);
     ctx.fillStyle = chartColors.band;
     ctx.fillRect(x - slot * 0.3, top, slot * 0.6, Math.max(2, bottom - top));
-    ctx.fillStyle = st.min < 9.6 ? chartColors.clip : chartColors.line;
+    ctx.fillStyle = st.min < weak ? chartColors.clip : chartColors.line;
     ctx.fillRect(x - slot * 0.3, bottom - 2, slot * 0.6, 3);
   });
   ctx.fillStyle = chartColors.label;
@@ -1750,6 +1819,18 @@ byId('settings-form').addEventListener('submit', event => {
     weak_crank_v: form.weak_crank_v.value,
     deep_sleep: form.deep_sleep.checked ? '1' : '0'
   }, () => 'Settings saved. New timing applies from the next cycle.');
+});
+byId('crank-reset').addEventListener('click', async () => {
+  if (!confirm('Start cranking health over for a new battery? The scores and monthly history are cleared, and the next 20 captured starts become the reference.')) return;
+  const message = byId('battery-message');
+  try {
+    message.className = 'message success';
+    message.textContent = await request('/api/crank/reset', {method: 'POST'});
+    refreshHealth();
+  } catch (error) {
+    message.className = 'message error';
+    message.textContent = `Not reset: ${error.message}`;
+  }
 });
 byId('battery-form').addEventListener('submit', event => {
   event.preventDefault();

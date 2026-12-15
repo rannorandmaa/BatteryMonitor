@@ -1193,6 +1193,199 @@ void rollDay(time_t now) {
 
 void recordLastStart(time_t when, float before, float min, float after);
 
+// ---- cranking health (NVS key "crank") ----
+// Each captured start gets a score from 0 to 100 against this battery's reference: the medians of
+// its first CRANK_REF_STARTS captured starts, kept until a new battery is fitted. A dip deeper or
+// longer than the reference, a slow recovery and a dip below the weak-crank level cost points.
+// The board's verdict is the median of the last few scores, so one cold morning doesn't decide it,
+// and monthly averages show the trend. crankScore() in web_ui.h uses the same formula.
+constexpr uint8_t CRANK_REF_STARTS = 20;
+constexpr uint8_t CRANK_MIN_REF = 5;      // starts needed before scoring
+constexpr uint8_t CRANK_RECENT = 5;       // scores in the verdict
+constexpr uint8_t CRANK_MONTHS = 12;
+constexpr uint32_t CRANK_MAGIC = 0xC4A4C001;
+struct CrankMonth {
+  uint16_t ym;         // year * 12 + month (0-11); 0 = unused
+  uint16_t starts;
+  uint16_t scored;
+  float sumDrop;       // before - lowest, V
+  float sumScore;
+  float minV;
+};
+struct CrankStats {
+  uint32_t magic;
+  uint8_t refCount;
+  uint8_t recentCount;
+  uint8_t recentNext;
+  int8_t recent[CRANK_RECENT];
+  float refDrop[CRANK_REF_STARTS];
+  uint16_t refBelowMs[CRANK_REF_STARTS];
+  CrankMonth months[CRANK_MONTHS];  // oldest first
+};
+CrankStats crank{};
+
+template <typename T>
+float medianOf(const T *values, uint8_t n) {
+  float sorted[CRANK_REF_STARTS];
+  for (uint8_t i = 0; i < n; ++i) {
+    sorted[i] = values[i];
+    for (uint8_t j = i; j > 0 && sorted[j] < sorted[j - 1]; --j) {
+      std::swap(sorted[j], sorted[j - 1]);
+    }
+  }
+  return n == 0 ? NAN : n % 2 ? sorted[n / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+}
+
+float crankRefDrop() { return medianOf(crank.refDrop, crank.refCount); }
+float crankRefBelowMs() { return medianOf(crank.refBelowMs, crank.refCount); }
+
+// 0-100, or -1 while the reference is still being learned.
+int crankScore(float before, float min, uint32_t belowMs, float after) {
+  if (crank.refCount < CRANK_MIN_REF || std::isnan(before) || std::isnan(min)) {
+    return -1;
+  }
+  const float refDrop = std::max(0.3f, crankRefDrop());
+  const float refBelow = std::max(200.0f, crankRefBelowMs());
+  float score = 100;
+  score -= std::min(40.0f, std::max(0.0f, (before - min - refDrop) / refDrop * 100));  // 10% deeper: -10
+  score -= std::min(20.0f, std::max(0.0f, (belowMs - refBelow) / refBelow * 10));     // twice as long: -10
+  if (!std::isnan(after) && after < batteryProfile().chargingV) {                     // not charging yet
+    score -= std::min(20.0f, std::max(0.0f, (before - after - 0.1f) * 50));            // 0.3 V short: -10
+  }
+  if (min * 1000 < weakCrankMv) {
+    score = std::min(score, 35.0f);
+  }
+  return static_cast<int>(lroundf(std::max(0.0f, score)));
+}
+
+// Median of the last few scores, or -1.
+int crankHealth() {
+  return crank.recentCount ? static_cast<int>(lroundf(medianOf(crank.recent, crank.recentCount))) : -1;
+}
+
+const char *crankGrade(int score) {
+  return score < 0 ? nullptr : score >= 70 ? "good" : score >= 40 ? "weak" : "replace";
+}
+
+// Adds a captured start; ym = year * 12 + month (0-11).
+int crankAdd(uint16_t ym, float before, float min, uint32_t belowMs, float after) {
+  if (std::isnan(before) || std::isnan(min) || before <= min) {
+    return -1;
+  }
+  const int score = crankScore(before, min, belowMs, after);
+  if (crank.refCount < CRANK_REF_STARTS) {
+    crank.refDrop[crank.refCount] = before - min;
+    crank.refBelowMs[crank.refCount] = static_cast<uint16_t>(std::min<uint32_t>(belowMs, 65535));
+    ++crank.refCount;
+  }
+  if (score >= 0) {
+    crank.recent[crank.recentNext] = static_cast<int8_t>(score);
+    crank.recentNext = (crank.recentNext + 1) % CRANK_RECENT;
+    crank.recentCount = std::min<uint8_t>(crank.recentCount + 1, CRANK_RECENT);
+  }
+  CrankMonth *month = &crank.months[CRANK_MONTHS - 1];
+  if (month->ym != ym) {
+    if (month->ym > ym) {
+      return score;  // older than the newest month: only the reference and verdict use it
+    }
+    memmove(&crank.months[0], &crank.months[1], sizeof(CrankMonth) * (CRANK_MONTHS - 1));
+    *month = CrankMonth{ym, 0, 0, 0, 0, min};
+  }
+  ++month->starts;
+  month->sumDrop += before - min;
+  month->minV = std::min(month->minV, min);
+  if (score >= 0) {
+    ++month->scored;
+    month->sumScore += score;
+  }
+  return score;
+}
+
+bool saveCrank() {
+  esp_err_t result = nvs_set_blob(store, "crank", &crank, sizeof(crank));
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  return result == ESP_OK;
+}
+
+void resetCrank() {
+  crank = CrankStats{};
+  crank.magic = CRANK_MAGIC;
+}
+
+// Loads the stats; the first time, rebuilds them from the captured rows of starts.csv.
+void loadCrank() {
+  size_t length = sizeof(crank);
+  if (storeReady && nvs_get_blob(store, "crank", &crank, &length) == ESP_OK && length == sizeof(crank) &&
+      crank.magic == CRANK_MAGIC) {
+    return;
+  }
+  resetCrank();
+  FILE *file = filesystemReady ? fopen(STARTS_VFS_PATH, "r") : nullptr;
+  if (file == nullptr) {
+    return;
+  }
+  char line[128];
+  unsigned added = 0;
+  while (fgets(line, sizeof(line), file) != nullptr) {
+    int year = 0, month = 0;
+    char type[12] = "";
+    float before = NAN, min = NAN, after = NAN;
+    unsigned long belowMs = 0;
+    // 2026-12-11T01:57:00+02:00,captured,12.26,9.13,4670,14.81
+    if (sscanf(line, "%4d-%2d-%*[^,],%11[^,],%f,%f,%lu,%f", &year, &month, type, &before, &min, &belowMs,
+               &after) == 7 && strcmp(type, "captured") == 0 && month >= 1 && month <= 12) {
+      crankAdd(static_cast<uint16_t>(year * 12 + month - 1), before, min, belowMs, after);
+      ++added;
+    }
+  }
+  fclose(file);
+  if (added) {
+    Serial.printf("Crank health rebuilt from %u logged starts.\n", added);
+    saveCrank();
+  }
+}
+
+// "crank" object for /api/health.
+void appendCrankJson(String &body) {
+  const int healthScore = crankHealth();
+  const char *grade = crankGrade(healthScore);
+  body += ",\"crank\":{\"ref_starts\":";
+  body += String(crank.refCount);
+  body += ",\"ref_size\":";
+  body += String(CRANK_REF_STARTS);
+  body += ",\"ref_min\":";
+  body += String(CRANK_MIN_REF);
+  body += ",\"ref_drop_v\":";
+  body += jsonNumber(crankRefDrop(), 2);
+  body += ",\"ref_below_ms\":";
+  body += jsonNumber(crankRefBelowMs(), 0);
+  body += ",\"charging_v\":";
+  body += String(batteryProfile().chargingV, 1);
+  body += ",\"weak_v\":";
+  body += String(weakCrankMv / 1000.0f, 1);
+  body += ",\"score\":";
+  body += healthScore >= 0 ? String(healthScore) : String("null");
+  body += ",\"grade\":";
+  body += grade ? String("\"") + grade + "\"" : String("null");
+  body += ",\"months\":[";
+  bool first = true;
+  for (const CrankMonth &m : crank.months) {
+    if (m.ym == 0 || m.starts == 0) {
+      continue;
+    }
+    char row[128];
+    snprintf(row, sizeof(row), "%s{\"month\":\"%04u-%02u\",\"starts\":%u,\"avg_drop_v\":%.2f,\"min_v\":%.2f,\"avg_score\":",
+             first ? "" : ",", m.ym / 12, m.ym % 12 + 1, m.starts, m.sumDrop / m.starts, m.minV);
+    body += row;
+    body += m.scored ? String(lroundf(m.sumScore / m.scored)) : String("null");
+    body += '}';
+    first = false;
+  }
+  body += "]}";
+}
+
 void logStart(time_t when, const char *type, float before, float min, uint32_t belowMs, float after) {
   char timestamp[32];
   if (!formatCsvTimestamp(when, timestamp, sizeof(timestamp))) {
@@ -1218,6 +1411,17 @@ void logStart(time_t when, const char *type, float before, float min, uint32_t b
   rollDay(when);
   ++health.dayStarts;
   recordLastStart(when, before, min, after);
+  struct tm local{};
+  if (!std::isnan(min) && localtime_r(&when, &local) != nullptr) {
+    const int score = crankAdd(static_cast<uint16_t>((local.tm_year + 1900) * 12 + local.tm_mon), before, min,
+                               belowMs, after);
+    if (!saveCrank()) {
+      Serial.println("ERROR: Cannot save crank health.");
+    }
+    if (score >= 0) {
+      Serial.printf("Crank score %d; battery %d (%s).\n", score, crankHealth(), crankGrade(crankHealth()));
+    }
+  }
 }
 
 void serviceCrankEvents() {
@@ -1546,6 +1750,8 @@ void publishDiscovery() {
       {"binary_sensor", "alert_parked_drain", "Parked drain alert", nullptr, "problem", nullptr, nullptr, false},
       {"binary_sensor", "alert_charging", "Charging fault alert", nullptr, "problem", nullptr, nullptr, false},
       {"sensor", "alerts", "Alerts", nullptr, nullptr, nullptr, "mdi:alert-outline", false},
+      {"sensor", "crank_score", "Cranking score", nullptr, nullptr, "measurement", "mdi:engine-outline", false},
+      {"sensor", "crank_health", "Cranking health", nullptr, nullptr, nullptr, "mdi:car-battery", false},
       {"sensor", "firmware", "Firmware", nullptr, nullptr, nullptr, "mdi:chip", true},
       {"sensor", "updated", "Last reading", nullptr, "timestamp", nullptr, nullptr, true},
       {"sensor", "rssi", "Hotspot signal", "dBm", "signal_strength", "measurement", nullptr, true},
@@ -1626,6 +1832,12 @@ void publishState() {
   appendJsonField(body, "last_start_after", jsonNumber(lastStartAfter, 2));
   appendTripsMqtt(body, now);
   appendAlertsMqtt(body);
+  const int crankScoreNow = crankHealth();
+  appendJsonField(body, "crank_score", crankScoreNow >= 0 ? String(crankScoreNow) : String("null"));
+  const char *grade = crankGrade(crankScoreNow);
+  appendJsonField(body, "crank_health",
+                  String("\"") + (grade == nullptr ? "learning" : strcmp(grade, "good") == 0 ? "Good" :
+                                   strcmp(grade, "weak") == 0 ? "Weak" : "Replace soon") + "\"");
   appendJsonField(body, "firmware", "\"" FIRMWARE_VERSION "\"");
   appendJsonField(body, "updated", clockReady() ? jsonTimestamp(now) : String("null"));
   appendJsonField(body, "rssi", String(WiFi.RSSI()));
@@ -2867,7 +3079,7 @@ void handleWebHealth() {
   const time_t now = time(nullptr);
   const float drain = drainRate();
   String body;
-  body.reserve(1024);
+  body.reserve(2048);
   body = "{";
   appendBatteryJson(body);
   // charging system: now, or from the last drive
@@ -2930,6 +3142,7 @@ void handleWebHealth() {
   body += String(health.dayStarts);
   body += '}';
   appendTripsJson(body, now);
+  appendCrankJson(body);
   body += ",\"crank_v\":";
   body += String(config.crankMv / 1000.0f, 2);
   body += '}';
@@ -3409,6 +3622,17 @@ void startWifi() {
   webServer.on("/api/settings", HTTP_GET, handleWebSettingsGet);
   webServer.on("/api/settings", HTTP_POST, handleWebSettingsPost);
   webServer.on("/api/calibrate", HTTP_POST, handleWebCalibrate);
+  webServer.on("/api/crank/reset", HTTP_POST, []() {
+    resetCrank();
+    if (!saveCrank()) {
+      sendWebError(500, "Cannot save crank health.");
+      return;
+    }
+    mqttStatePending = true;
+    Serial.println("Crank health reset for a new battery.");
+    webServer.sendHeader("Cache-Control", "no-store");
+    webServer.send(200, "text/plain", "Reset. The next 20 captured starts become the new battery's reference.");
+  });
   webServer.on("/api/logs/clear", HTTP_POST, handleWebClearLogs);
   webServer.on("/api/format", HTTP_POST, handleWebFormat);
   webServer.on("/voltages.csv", HTTP_GET, handleWebDownload);
@@ -3496,6 +3720,7 @@ void setup() {
   } else if (!prepareCsv()) {
     loggingFailed = true;
   }
+  loadCrank();
   restoreClock();
   startSampler();
   startWifi();
