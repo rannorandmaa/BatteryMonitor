@@ -48,14 +48,14 @@ jobs:
             -DFIRMWARE_VERSION=\"${{ github.ref_name }}\"
             -DGITHUB_REPO=\"${{ github.repository }}\"
         run: |
-          pio run -e esp32-c3-devkitm-1
+          pio run
           mkdir -p dist
-          cp .pio/build/esp32-c3-devkitm-1/firmware.bin dist/firmware.bin
+          cp .pio/build/esp32-c3/firmware.bin dist/firmware.bin
           # A complete image for flashing a new board over USB at address 0x0.
           pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32c3 merge_bin -o dist/firmware-full.bin \
             --flash_mode keep --flash_freq keep --flash_size keep \
-            0x0 .pio/build/esp32-c3-devkitm-1/bootloader.bin \
-            0x8000 .pio/build/esp32-c3-devkitm-1/partitions.bin \
+            0x0 .pio/build/esp32-c3/bootloader.bin \
+            0x8000 .pio/build/esp32-c3/partitions.bin \
             0xe000 "$(ls ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin)" \
             0x10000 dist/firmware.bin
           (cd dist && sha256sum firmware.bin firmware-full.bin > SHA256SUMS.txt)

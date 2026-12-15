@@ -36,12 +36,6 @@
 #include <limits>
 #include <ctime>
 
-// 1 = deep sleep between cycles (normal use). 0 = stay awake with Wi-Fi on for
-// the sleep length instead (testing; keeps USB power banks switched on).
-// Change here or override per build with -DENABLE_DEEP_SLEEP=0 in platformio.ini.
-#ifndef ENABLE_DEEP_SLEEP
-#define ENABLE_DEEP_SLEEP 1
-#endif
 
 // Release version and update source. CI sets FIRMWARE_VERSION from the release tag;
 // local builds are "dev" and never update themselves.
@@ -79,7 +73,9 @@
 #endif
 
 namespace {
-constexpr bool DEEP_SLEEP_ENABLED = ENABLE_DEEP_SLEEP != 0;
+// Deep sleep between cycles (normal use), or stay awake with Wi-Fi on for the sleep
+// length instead (keeps power banks switched on). A setting, NVS key "sleep".
+bool deepSleepEnabled = true;
 constexpr uint8_t BATTERY_PIN = 0;
 constexpr uint8_t STATUS_LED_PIN = 8;
 constexpr float TOP_RESISTOR_OHMS = 100000.0f;
@@ -514,6 +510,25 @@ void loadNetConfig() {
 bool hotspotEnabled() { return net.hotspotSsid[0] != '\0'; }
 bool mqttEnabled() { return hotspotEnabled() && net.mqttHost[0] != '\0'; }
 
+void loadDeepSleep() {
+  uint8_t value = 1;
+  if (storeReady && nvs_get_u8(store, "sleep", &value) == ESP_OK) {
+    deepSleepEnabled = value != 0;
+  }
+}
+
+bool saveDeepSleep(bool enabled) {
+  esp_err_t result = nvs_set_u8(store, "sleep", enabled ? 1 : 0);
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  if (result != ESP_OK) {
+    return false;
+  }
+  deepSleepEnabled = enabled;
+  return true;
+}
+
 void loadConfig() {
   Config stored{};
   size_t length = sizeof(stored);
@@ -709,7 +724,7 @@ bool readBatteryVoltage(float &voltage) {
 void printHelp() {
   Serial.println("SETTIME <Unix seconds UTC> - set and persist clock; requires voltage >1V to log");
   Serial.printf("Cycle: awake %us, measure every %us, then %s %us.\n", config.awakeSeconds,
-                config.measureSeconds, DEEP_SLEEP_ENABLED ? "deep sleep" : "idle (deep sleep DISABLED)",
+                config.measureSeconds, deepSleepEnabled ? "deep sleep" : "idle (deep sleep off)",
                 config.sleepSeconds);
   Serial.println("At <=1V: stay awake, flash LED, recheck regularly; no CSV rows.");
   Serial.println("DUMP - print CSV between BEGIN CSV and END CSV");
@@ -2042,14 +2057,15 @@ void serviceMonitoring() {
     Serial.println("Engine running; staying awake through the drive.");
   } else if (cycleComplete) {
     cycleActive = false;
-    if (DEEP_SLEEP_ENABLED) {
+    if (deepSleepEnabled) {
       enterDeepSleep();
       return;
     }
     saveHealth();
+    saveTrips();
     simulatedSleepActive = true;
     simulatedSleepStartedMs = now;
-    Serial.printf("Deep sleep disabled; staying awake for %u seconds.\n", config.sleepSeconds);
+    Serial.printf("Deep sleep off; staying awake for %u seconds.\n", config.sleepSeconds);
     return;
   }
   updateHealth(voltage);
@@ -2171,7 +2187,7 @@ void handleWebStatus() {
   body += ",\"sleep_s\":";
   body += String(config.sleepSeconds);
   body += ",\"deep_sleep_enabled\":";
-  body += DEEP_SLEEP_ENABLED ? "true" : "false";
+  body += deepSleepEnabled ? "true" : "false";
   body += ",\"live_active\":";
   body += liveActive() ? "true" : "false";
   size_t storageTotal = 0;
@@ -2701,7 +2717,7 @@ void appendSettingsJson(String &body) {
   body += ",\"calibration\":";
   body += String(config.calibrationPpm / 1000000.0f, 4);
   body += ",\"deep_sleep_enabled\":";
-  body += DEEP_SLEEP_ENABLED ? "true" : "false";
+  body += deepSleepEnabled ? "true" : "false";
   body += '}';
 }
 
@@ -2746,6 +2762,8 @@ void handleWebSettingsPost() {
                       "shorter than awake, warning 11.0-12.6 V, crank threshold 8.0-12.5 V.");
     return;
   }
+  const bool sleepGiven = webServer.hasArg("deep_sleep");
+  const bool nextSleep = webServer.arg("deep_sleep") == "1";
   const Config previous = config;
   config = next;
   if (!saveConfig()) {
@@ -2754,6 +2772,16 @@ void handleWebSettingsPost() {
     return;
   }
   applyConfig();
+  if (sleepGiven && nextSleep != deepSleepEnabled) {
+    if (!saveDeepSleep(nextSleep)) {
+      sendWebError(500, "Cannot save the deep sleep setting.");
+      return;
+    }
+    if (nextSleep) {
+      simulatedSleepActive = false;  // end an idle period; sleep after the next cycle
+    }
+    Serial.printf("Deep sleep %s.\n", nextSleep ? "on" : "off");
+  }
   Serial.println("Settings saved from Wi-Fi.");
   handleWebSettingsGet();
 }
@@ -2999,6 +3027,7 @@ void setup() {
   loadConfig();
   loadNetConfig();
   loadOtaInterval();
+  loadDeepSleep();
   loadHealth();
   loadTrips();
   analogReadResolution(12);

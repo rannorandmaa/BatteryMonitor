@@ -26,5 +26,5 @@ jobs:
         run: pip install --upgrade platformio
 
       # No wifi_secrets.h here: network settings are set on the board, not in the build.
-      - name: Build both environments
-        run: pio run -e esp32-c3-devkitm-1 -e esp32-c3-nosleep
+      - name: Build
+        run: pio run

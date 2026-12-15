@@ -118,7 +118,7 @@
       voltage_v: Number(restingVoltage(latestReadingTime()).toFixed(3)),
       measurement_age_s: e % 10, filesystem_ready: true, logging_failed: false,
       uptime_s: uptimeOffset + e, sleep_in_s: 60 - ((uptimeOffset + e) % 60), next_check_in_s: 10 - (e % 10),
-      sleep_s: settings.sleep_s, deep_sleep_enabled: true, live_active: live.active(),
+      sleep_s: settings.sleep_s, deep_sleep_enabled: settings.deep_sleep_enabled, live_active: live.active(),
       storage_total_bytes: 1441792, storage_used_bytes: 331776 + e * 26, battery: battery()
     };
   }
@@ -311,6 +311,7 @@
           if (form.has('measure_s')) settings.measure_s = n('measure_s');
           if (form.has('low_warn_v')) settings.low_warn_v = n('low_warn_v');
           if (form.has('crank_v')) settings.crank_v = n('crank_v');
+          if (form.has('deep_sleep')) settings.deep_sleep_enabled = form.get('deep_sleep') === '1';
         }
         return json(settings);
       case '/api/calibrate':

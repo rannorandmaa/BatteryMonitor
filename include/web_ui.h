@@ -392,6 +392,8 @@ footer.container { padding-block: 0; }
 <label for="set-measure">Reading every<span class="field"><input id="set-measure" name="measure_s" type="number" min="5" max="60" step="1" inputmode="numeric" required><span>s</span></span></label>
 <label for="set-warn">Low-voltage warning<span class="field"><input id="set-warn" name="low_warn_v" type="number" min="11" max="12.6" step="0.05" inputmode="decimal" required><span>V</span></span></label>
 <label for="set-crank">Crank threshold<span class="field"><input id="set-crank" name="crank_v" type="number" min="8" max="12.5" step="0.1" inputmode="decimal" required><span>V</span></span></label>
+<label class="check" for="set-deep-sleep"><input id="set-deep-sleep" name="deep_sleep" type="checkbox"> Deep sleep between checks</label>
+<p id="deep-sleep-note" class="meta"></p>
 <button id="settings-save" class="btn btn--primary" type="submit">Save settings</button>
 </form>
 <p id="settings-message" class="message" role="status"></p>
@@ -543,7 +545,7 @@ const phases = {
 };
 const sleepNotes = {
   on: sleep => `Wi-Fi is on only while the board is awake. It switches off during the ${sleep} deep sleep, even if you stay connected. This network has no internet.`,
-  off: sleep => `Deep sleep is off in this firmware, so Wi-Fi stays on. Between logging cycles the board idles for ${sleep} without taking readings. This network has no internet.`
+  off: sleep => `Deep sleep is off (Settings), so Wi-Fi stays on. Between logging cycles the board idles for ${sleep} without taking readings. This network has no internet.`
 };
 let lastCsv = null;
 // Lead-acid guide values, drawn as dashed lines on both charts.
@@ -1635,6 +1637,8 @@ async function loadSettings() {
     form.measure_s.value = cfg.measure_s;
     form.low_warn_v.value = cfg.low_warn_v.toFixed(2);
     form.crank_v.value = cfg.crank_v.toFixed(1);
+    form.deep_sleep.checked = cfg.deep_sleep_enabled;
+    deepSleepNote();
     byId('cal-factor').textContent = cfg.calibration.toFixed(4);
   } catch (error) {
     byId('settings-message').className = 'message error';
@@ -1664,12 +1668,19 @@ async function postForm(button, message, path, fields, success) {
     button.removeAttribute('aria-busy');
   }
 }
+function deepSleepNote() {
+  byId('deep-sleep-note').textContent = byId('set-deep-sleep').checked
+    ? 'Normal use: the board and its Wi-Fi switch off between checks, so a power bank lasts weeks.'
+    : 'Stays awake with Wi-Fi on between checks: the dashboard is always reachable and power banks that switch off at low current stay on, but the board uses about 10 times more power.';
+}
+byId('set-deep-sleep').addEventListener('change', deepSleepNote);
 byId('settings-form').addEventListener('submit', event => {
   event.preventDefault();
   const form = event.target;
   postForm(byId('settings-save'), byId('settings-message'), '/api/settings', {
     sleep_s: String(Number(form.sleep_min.value) * 60), awake_s: form.awake_s.value,
-    measure_s: form.measure_s.value, low_warn_v: form.low_warn_v.value, crank_v: form.crank_v.value
+    measure_s: form.measure_s.value, low_warn_v: form.low_warn_v.value, crank_v: form.crank_v.value,
+    deep_sleep: form.deep_sleep.checked ? '1' : '0'
   }, () => 'Settings saved. New timing applies from the next cycle.');
 });
 byId('cal-form').addEventListener('submit', event => {

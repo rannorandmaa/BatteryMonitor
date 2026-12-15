@@ -60,10 +60,7 @@ The divider scales 14.4 V down to about 1.31 V at the ADC, well inside the calib
 
    PlatformIO detects the serial port by itself. If it picks the wrong one, uncomment `upload_port` in `platformio.ini`.
 
-| Environment | Purpose |
-| --- | --- |
-| `esp32-c3-devkitm-1` (default) | Normal firmware with the deep sleep cycle |
-| `esp32-c3-nosleep` | Stays awake with Wi-Fi on, for bench testing (`pio run -e esp32-c3-nosleep -t upload`) |
+There is one build. Deep sleep is a setting: turn off **Deep sleep between checks** in **Settings → Monitoring** to keep the board awake with Wi-Fi on, for bench testing or for power banks that switch off at low current.
 
 To set up a new board without building, flash `firmware-full.bin` from a [release](https://github.com/rannorandmaa/BatteryMonitor/releases) at address 0x0, for example with `esptool.py --chip esp32c3 write_flash 0x0 firmware-full.bin` or the [web flasher](https://espressif.github.io/esptool-js/).
 
@@ -172,7 +169,7 @@ include/wifi_secrets.example.h  optional first-boot network settings
 tools/                  demo page and certificate generators
 demo/index.html         the dashboard on sample data
 .github/workflows/      CI build, and releases from version tags
-platformio.ini          build environments
+platformio.ini          build settings
 docs/images/            README screenshots
 marketing/              Instagram story frames and video
 ```
