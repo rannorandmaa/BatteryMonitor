@@ -5,6 +5,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
+#include <ESPmDNS.h>
 #include <Update.h>
 #include <PubSubClient.h>
 #include "web_ui.h"
@@ -537,6 +538,7 @@ constexpr size_t CAR_NAME_CHARS = 24;
 char carName[CAR_NAME_MAX + 1] = "";  // "" = unnamed
 char carSlug[CAR_NAME_MAX + 1] = "car";  // lowercase letters and digits joined by '-'
 char apName[33] = "CarBatteryMonitor";
+char hostName[32] = "battery-car";  // network name; also http://<hostName>.local
 
 // Allowed: printable characters except quotes and backslashes, which would break JSON.
 bool validCarName(const char *text) {
@@ -609,6 +611,7 @@ void applyCarName() {
     }
     snprintf(apName, sizeof(apName), "%s-%s", AP_PREFIX, shortSlug);
   }
+  snprintf(hostName, sizeof(hostName), "battery-%s", carSlug);
 }
 
 void loadCarName() {
@@ -886,6 +889,7 @@ void printHelp() {
   Serial.println("HELP - show commands");
   Serial.printf("Car: %s. Password-protected Wi-Fi: %s; dashboard: http://192.168.4.1\n",
                 carName[0] ? carName : "(no name)", apName);
+  Serial.printf("On the hotspot or home network: http://%s.local\n", hostName);
   Serial.printf("Battery: %s, %s.\n", batteryProfile().label,
                 batteryAh ? (String(batteryAh) + " Ah").c_str() : "capacity not set");
   Serial.println("Reset to access commands. Saved clock resumes automatically after power loss.");
@@ -1379,7 +1383,7 @@ void serviceHotspot() {
       hotspotTrying = false;
       hotspotFailure = WL_IDLE_STATUS;
       hotspotConnectedMs = now;
-      Serial.printf("Hotspot connected, IP %s.\n", WiFi.localIP().toString().c_str());
+      Serial.printf("Hotspot connected, IP %s, also http://%s.local\n", WiFi.localIP().toString().c_str(), hostName);
     }
     if (!ntpStarted) {
       ntpStarted = true;
@@ -2179,6 +2183,7 @@ void enterDeepSleep() {
   gpio_deep_sleep_hold_en();
   if (wifiReady) {
     stopMqtt();
+    MDNS.end();
     webServer.stop();
     const bool apStopped = WiFi.softAPdisconnect(true);
     const bool radioStopped = WiFi.mode(WIFI_OFF);
@@ -2451,7 +2456,9 @@ void handleWebNetwork() {
   body += hotspotState;
   body += "\",\"address\":";
   body += connected ? jsonString(WiFi.localIP().toString().c_str()) : String("null");
-  body += ",\"rssi\":";
+  body += ",\"local_name\":\"";
+  body += hostName;
+  body += ".local\",\"rssi\":";
   body += connected ? String(WiFi.RSSI()) : String("null");
   body += ",\"connected_s\":";
   body += secondsAgo(hotspotConnectedMs, connected);
@@ -3195,7 +3202,7 @@ void sendFileDownload(const char *path, const char *vfsPath, const char *filenam
 void startWifi() {
   const IPAddress address(192, 168, 4, 1);
   const IPAddress mask(255, 255, 255, 0);
-  WiFi.setHostname((String("battery-") + carSlug).c_str());  // how the phone hotspot lists it
+  WiFi.setHostname(hostName);  // how the phone hotspot or router lists it
   if (!WiFi.mode(hotspotEnabled() ? WIFI_AP_STA : WIFI_AP) || !WiFi.softAPConfig(address, address, mask) ||
       !WiFi.softAP(apName, net.apPassword)) {
     Serial.println("ERROR: Cannot start Wi-Fi access point; serial monitoring remains available.");
@@ -3235,6 +3242,12 @@ void startWifi() {
   webServer.begin();
   wifiReady = true;
   Serial.printf("Password-protected Wi-Fi %s ready: http://192.168.4.1\n", apName);
+  // http://battery-<car>.local on the hotspot or home network (mDNS follows the IP once joined).
+  if (MDNS.begin(hostName)) {
+    MDNS.addService("http", "tcp", 80);
+  } else {
+    Serial.println("ERROR: Cannot start mDNS; use the IP address instead.");
+  }
   setupMqtt();
   startHotspot();
 }

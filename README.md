@@ -134,7 +134,7 @@ Give each board its car's name in **Settings → Connections → Car name**, for
 - **Board Wi-Fi:** `CarBatteryMonitor-audi-sq7`, so boards parked side by side are easy to tell apart.
 - **Dashboard:** the header and the browser tab.
 - **Downloads:** files like `audi-sq7-voltages.csv` and `audi-sq7-trips.csv`.
-- **Phone hotspot:** the board appears as `battery-audi-sq7`.
+- **Phone hotspot or home Wi-Fi:** the board appears as `battery-audi-sq7` and opens at **http://battery-audi-sq7.local**, so you don't need its IP address. Windows, macOS, iPhone and Linux resolve `.local` names; on Android it depends on the phone, so the IP (in **Settings → Network**) is the fallback. With deep sleep on, the board answers only while it is awake.
 - **Home Assistant:** each board is its own device, "Audi SQ7 battery", with entities such as `sensor.audi_sq7_battery_voltage`. The MQTT state carries `"car": "Audi SQ7"`, and topics use the board's hardware ID (`car_battery/car_battery_a1b2c3/state`), so they stay the same if you rename the car.
 
 Name the car before Home Assistant first sees the board: Home Assistant keeps the entity IDs it created first and only updates the device name. Accented letters become plain ones in the Wi-Fi name and file names (Škoda becomes `skoda`). To name a board before its first boot, set `CAR_NAME` in `include/wifi_secrets.h`.

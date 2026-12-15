@@ -1480,7 +1480,7 @@ async function refreshNetwork() {
     } else {
       const [label, tone] = HOTSPOT_STATES[h.state] || ['Unknown', 'caution'];
       const parts = [];
-      if (h.state === 'connected') parts.push(h.address, `signal ${h.rssi} dBm`, `connected ${duration(h.connected_s)}`);
+      if (h.state === 'connected') parts.push(`${h.address} or ${h.local_name}`, `signal ${h.rssi} dBm`, `connected ${duration(h.connected_s)}`);
       if (h.state === 'not_found') parts.push('Is the phone hotspot on and in range?');
       if (h.state === 'rejected') parts.push('Check the hotspot password.');
       if (h.retry_s !== null) parts.push(`next try in ${duration(h.retry_s)}`);

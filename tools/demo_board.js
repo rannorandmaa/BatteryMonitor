@@ -250,7 +250,7 @@
     const e = elapsed();
     return {
       ap: {name: 'CarBatteryMonitor-demo-car', address: '192.168.4.1', clients: 1},
-      hotspot: {configured: true, name: 'Car hotspot', state: 'connected', address: '192.168.43.27',
+      hotspot: {configured: true, name: 'Car hotspot', state: 'connected', address: '192.168.43.27', local_name: 'battery-demo-car.local',
                 rssi: -50 - Math.round(hash(Math.floor(e / 5)) * 6), connected_s: uptimeOffset + e - 4,
                 retry_s: null, clock_synced_s: uptimeOffset + e - 3},
       mqtt: {configured: true, host: 'mqtt.example.com', port: 8883, tls: true, connected: true, error: 0, tried: true,
