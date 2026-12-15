@@ -325,6 +325,10 @@ footer.container { padding-block: 0; }
 <dl class="card__figure"><dt>Installed version</dt><dd id="fw-version">--</dd></dl>
 <p id="fw-status">Loading</p>
 <label class="check" for="fw-auto"><input id="fw-auto" type="checkbox"> Install new releases automatically</label>
+<form id="fw-interval-form" class="form form--inline" novalidate>
+<label for="fw-interval">Check for updates every<span class="field"><input id="fw-interval" name="interval_h" type="number" min="1" max="168" step="1" inputmode="numeric" required><span>h</span></span></label>
+<button id="fw-interval-save" class="btn" type="submit">Save</button>
+</form>
 <div class="card__actions"><button id="fw-check" class="btn" type="button">Check for updates</button><button id="fw-install" class="btn btn--primary" type="button" hidden>Install</button></div>
 <p id="fw-message" class="message" role="status"></p>
 <div class="card__row">
@@ -1485,6 +1489,12 @@ async function refreshFirmware() {
   byId('fw-version').textContent = u.version;
   byId('fw-auto').checked = u.auto;
   byId('fw-auto').disabled = !u.release_build;
+  const interval = byId('fw-interval');
+  interval.min = u.interval_min_h;
+  interval.max = u.interval_max_h;
+  if (document.activeElement !== interval) interval.value = u.interval_h;
+  interval.disabled = !u.release_build || !u.auto;
+  byId('fw-interval-save').disabled = interval.disabled;
   const checked = u.checked_s === null ? '' : ` Checked ${duration(u.checked_s)} ago.`;
   const texts = {
     checking: ['Checking GitHub for a new release…', 'caution'],
@@ -1501,7 +1511,10 @@ async function refreshFirmware() {
   const installable = u.latest && (u.newer || (!u.release_build && u.latest !== u.version));
   byId('fw-install').hidden = !installable || ['installing', 'restarting'].includes(u.status);
   byId('fw-install').textContent = `Install ${u.latest}`;
-  byId('fw-source').textContent = `Releases from github.com/${u.repo}. Checked every 6 h while the phone hotspot is connected.`;
+  const every = u.interval_h === 1 ? 'every hour' : `every ${u.interval_h} h`;
+  byId('fw-source').textContent = `Releases from github.com/${u.repo}. ${u.auto && u.release_build
+    ? `Checked ${every} while the phone hotspot is connected${u.next_check_s !== null ? `; next check in about ${duration(u.next_check_s)}` : ''}.`
+    : 'Automatic checks are off; use Check for updates.'}`;
 }
 byId('fw-check').addEventListener('click', async () => {
   showMessage('fw-message', 'Checking…');
@@ -1530,6 +1543,23 @@ byId('fw-auto').addEventListener('change', async event => {
     showMessage('fw-message', event.target.checked ? 'New releases install automatically.' : 'Automatic updates are off.', 'success');
   } catch (error) {
     event.target.checked = !event.target.checked;
+    showMessage('fw-message', `Not saved: ${error.message}`, 'error');
+  }
+});
+byId('fw-interval-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = byId('fw-interval');
+  const hours = Number(input.value);
+  if (!Number.isInteger(hours) || hours < Number(input.min) || hours > Number(input.max)) {
+    showMessage('fw-message', `Check every ${input.min} to ${input.max} hours.`, 'error');
+    return;
+  }
+  try {
+    await postFields('/api/update', {action: 'interval', value: String(hours)});
+    showMessage('fw-message', `Saved. The board checks ${hours === 1 ? 'every hour' : `every ${hours} hours`}.`, 'success');
+    input.blur();
+    refreshFirmware();
+  } catch (error) {
     showMessage('fw-message', `Not saved: ${error.message}`, 'error');
   }
 });

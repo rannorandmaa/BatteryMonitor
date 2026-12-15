@@ -2,7 +2,8 @@ name: Release firmware
 
 # Push a version tag to publish a release, e.g.:
 #   git tag v1.1.0 && git push origin v1.1.0
-# Boards with automatic updates on install its firmware.bin within about 6 hours.
+# Boards with automatic updates on install its firmware.bin at their next check
+# (every 6 hours by default; set in Settings → Firmware).
 on:
   push:
     tags: ["v*.*.*"]

@@ -281,7 +281,7 @@
     return {from, seq, step_us: STEP_MS * 1000, rate: 18400 + Math.round(hash(seq / 200) * 900), b, c: []};
   }
 
-  const firmware = {auto: true, checkedAt: pageStart - 2 * HOUR - 14 * MIN};
+  const firmware = {auto: true, intervalH: 6, checkedAt: pageStart - 2 * HOUR - 14 * MIN};
 
   // ---- request routing ----
   const json = body => new Response(JSON.stringify(body), {status: 200, headers: {'Content-Type': 'application/json'}});
@@ -326,9 +326,16 @@
       case '/api/clock': return text('Clock set and saved (Europe/Tallinn display).');
       case '/api/update':
         if (method === 'POST' && form.get('action') === 'auto') firmware.auto = form.get('value') === '1';
+        else if (method === 'POST' && form.get('action') === 'interval') {
+          const hours = Number(form.get('value'));
+          if (!(Number.isInteger(hours) && hours >= 1 && hours <= 168)) return text('Check every 1 to 168 hours.', 400);
+          firmware.intervalH = hours;
+        }
         else if (method === 'POST' && form.get('action') === 'check') firmware.checkedAt = Date.now();
         else if (method === 'POST') return text('Not available in the demo: there is no board to update.', 403);
         return json({version: 'v1.0.0', release_build: true, repo: 'rannorandmaa/BatteryMonitor', auto: firmware.auto,
+                     interval_h: firmware.intervalH, interval_min_h: 1, interval_max_h: 168,
+                     next_check_s: firmware.auto ? Math.max(0, Math.floor((firmware.checkedAt + firmware.intervalH * HOUR - Date.now()) / 1000)) : null,
                      online: true, latest: 'v1.0.0', newer: false, checked_s: Math.floor((Date.now() - firmware.checkedAt) / 1000),
                      status: 'up_to_date', message: ''});
       case '/api/firmware': return text('Not available in the demo: there is no board to update.', 403);

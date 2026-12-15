@@ -1722,7 +1722,9 @@ void appendTripsJson(String &body, time_t now) {
 // While the phone hotspot gives internet, the board asks github.com which release is the
 // latest (the redirect of /releases/latest names its tag) and installs its firmware.bin.
 // TLS is checked against the roots in github_roots.h. Only release builds update themselves.
-constexpr time_t OTA_CHECK_INTERVAL_S = 6 * 3600;
+constexpr uint16_t OTA_INTERVAL_DEFAULT_H = 6;
+constexpr Range OTA_INTERVAL_RANGE_H = {1, 168};  // 1 hour to 1 week
+uint16_t otaIntervalH = OTA_INTERVAL_DEFAULT_H;     // NVS key "ota_h"
 constexpr uint32_t OTA_RETRY_MS = 10 * 60 * 1000;  // after a failed automatic check
 RTC_DATA_ATTR time_t otaLastCheck = 0;
 char otaLatest[32] = "";          // latest release tag, "" until checked
@@ -1759,6 +1761,25 @@ bool versionNewer(const char *candidate, const char *installed) {
   if (a.major != b.major) return a.major > b.major;
   if (a.minor != b.minor) return a.minor > b.minor;
   return a.patch > b.patch;
+}
+
+void loadOtaInterval() {
+  uint16_t hours = 0;
+  if (storeReady && nvs_get_u16(store, "ota_h", &hours) == ESP_OK && inRange(hours, OTA_INTERVAL_RANGE_H)) {
+    otaIntervalH = hours;
+  }
+}
+
+bool saveOtaInterval(uint16_t hours) {
+  esp_err_t result = nvs_set_u16(store, "ota_h", hours);
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  if (result != ESP_OK) {
+    return false;
+  }
+  otaIntervalH = hours;
+  return true;
 }
 
 bool releaseBuild() {
@@ -1864,7 +1885,7 @@ void serviceOta() {
   const time_t now = time(nullptr);
   const uint32_t nowMs = millis();
   const bool automatic = net.autoUpdate && releaseBuild() && clockReady() && !liveActive() &&
-                         (otaLastCheck == 0 || now - otaLastCheck >= OTA_CHECK_INTERVAL_S || now < otaLastCheck) &&
+                         (otaLastCheck == 0 || now - otaLastCheck >= otaIntervalH * 3600L || now < otaLastCheck) &&
                          (!otaFailed || nowMs - otaFailedMs >= OTA_RETRY_MS);
   const bool requested = otaCheckRequested || otaInstallRequested;
   if (!requested && !(automatic && online())) {
@@ -2250,6 +2271,16 @@ void handleWebUpdateGet() {
   body += jsonString(GITHUB_REPO);
   body += ",\"auto\":";
   body += net.autoUpdate ? "true" : "false";
+  body += ",\"interval_h\":";
+  body += String(otaIntervalH);
+  body += ",\"interval_min_h\":";
+  body += String(OTA_INTERVAL_RANGE_H.min);
+  body += ",\"interval_max_h\":";
+  body += String(OTA_INTERVAL_RANGE_H.max);
+  body += ",\"next_check_s\":";
+  body += net.autoUpdate && releaseBuild() && otaLastCheck && now >= otaLastCheck
+              ? String(std::max(0L, static_cast<long>(otaLastCheck + otaIntervalH * 3600L - now)))
+              : String("null");
   body += ",\"online\":";
   body += online() ? "true" : "false";
   body += ",\"latest\":";
@@ -2266,13 +2297,23 @@ void handleWebUpdateGet() {
   sendJson(body);
 }
 
-// action=check | install | auto (with value=1 or 0)
+// action=check | install | auto (value=1 or 0) | interval (value=hours)
 void handleWebUpdatePost() {
   const String action = webServer.arg("action");
   if (action == "check") {
     otaCheckRequested = true;
   } else if (action == "install") {
     otaInstallRequested = true;
+  } else if (action == "interval") {
+    const long hours = webServer.arg("value").toInt();
+    if (!inRange(hours, OTA_INTERVAL_RANGE_H)) {
+      sendWebError(400, "Check every 1 to 168 hours.");
+      return;
+    }
+    if (!saveOtaInterval(static_cast<uint16_t>(hours))) {
+      sendWebError(500, "Cannot save the setting.");
+      return;
+    }
   } else if (action == "auto") {
     net.autoUpdate = webServer.arg("value") == "1";
     if (!saveNetConfig()) {
@@ -2283,7 +2324,7 @@ void handleWebUpdatePost() {
     sendWebError(400, "Unknown action.");
     return;
   }
-  if (action != "auto" && !online()) {
+  if ((action == "check" || action == "install") && !online()) {
     otaCheckRequested = otaInstallRequested = false;
     sendWebError(409, "Needs the phone hotspot for internet. Or upload firmware.bin from a file.");
     return;
@@ -2957,6 +2998,7 @@ void setup() {
   openStore();
   loadConfig();
   loadNetConfig();
+  loadOtaInterval();
   loadHealth();
   loadTrips();
   analogReadResolution(12);

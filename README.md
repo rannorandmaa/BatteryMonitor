@@ -131,7 +131,7 @@ State is retained on `car_battery/<id>/state`, so Home Assistant keeps the last 
 
 ## Firmware updates
 
-Release builds update themselves from this repository's [GitHub releases](https://github.com/rannorandmaa/BatteryMonitor/releases). While the phone hotspot gives internet, the board checks every 6 hours. When a newer version is out, it installs `firmware.bin` once the car is parked and restarts. Logs, settings and network settings are kept. The download is checked against the GitHub root certificates in `include/github_roots.h`, and the board verifies the image before it switches to it.
+Release builds update themselves from this repository's [GitHub releases](https://github.com/rannorandmaa/BatteryMonitor/releases). While the phone hotspot gives internet, the board checks every 6 hours; change the interval (1 hour to 1 week) in **Settings → Firmware**. When a newer version is out, it installs `firmware.bin` once the car is parked and restarts. Logs, settings and network settings are kept. The download is checked against the GitHub root certificates in `include/github_roots.h`, and the board verifies the image before it switches to it.
 
 **Settings → Firmware** shows the installed version and the latest release. It has buttons to check or install now, and a switch for automatic updates. Without internet, upload `firmware.bin` from a release under **Install from a file**.
 
