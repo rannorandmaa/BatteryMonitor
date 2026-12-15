@@ -115,19 +115,20 @@ struct BatteryProfile {
   uint16_t warnMv;   // default low-voltage warning
   uint16_t crankMv;  // default crank threshold
   uint16_t weakMv;   // default weak-crank alert level: lowest voltage of a start below this
-  bool flat;         // voltage hardly moves with charge: no mA or days estimates
+  bool flat;
+  uint8_t lifeMin, lifeMax;  // typical service life, years         // voltage hardly moves with charge: no mA or days estimates
 };
 constexpr BatteryProfile BATTERY_PROFILES[] = {
     {"agm", "AGM", {11.80f, 11.95f, 12.05f, 12.15f, 12.25f, 12.35f, 12.45f, 12.55f, 12.65f, 12.75f, 12.85f},
-     13.2f, 13.6f, 15.5f, 12000, 11500, 8800, false},
+     13.2f, 13.6f, 15.5f, 12000, 11500, 8800, false, 5, 7},
     {"efb", "EFB", {11.90f, 12.00f, 12.10f, 12.18f, 12.26f, 12.34f, 12.42f, 12.50f, 12.58f, 12.65f, 12.72f},
-     13.2f, 13.6f, 15.3f, 12000, 11500, 8800, false},
+     13.2f, 13.6f, 15.3f, 12000, 11500, 8800, false, 4, 6},
     {"flooded", "Standard (flooded)",
      {11.89f, 11.98f, 12.06f, 12.15f, 12.24f, 12.32f, 12.40f, 12.48f, 12.55f, 12.62f, 12.68f},
-     13.2f, 13.5f, 15.2f, 12000, 11500, 8800, false},
+     13.2f, 13.5f, 15.2f, 12000, 11500, 8800, false, 3, 5},
     {"lifepo4", "Lithium (LiFePO4)",
      {10.00f, 12.00f, 12.80f, 12.90f, 13.00f, 13.05f, 13.10f, 13.20f, 13.30f, 13.40f, 13.60f},
-     13.7f, 13.9f, 14.8f, 12800, 12000, 10500, true},
+     13.7f, 13.9f, 14.8f, 12800, 12000, 10500, true, 8, 10},
 };
 constexpr uint8_t BATTERY_PROFILE_COUNT = sizeof(BATTERY_PROFILES) / sizeof(BATTERY_PROFILES[0]);
 constexpr uint16_t CAPACITY_MIN_AH = 2;
@@ -135,6 +136,52 @@ constexpr uint16_t CAPACITY_MAX_AH = 250;
 uint8_t batteryType = 0;     // index into BATTERY_PROFILES; AGM by default
 uint16_t batteryAh = 0;      // 0 = not set
 uint16_t weakCrankMv = 8800; // weak-crank alert level, NVS key "weakmv"
+uint32_t batteryFitted = 0;  // date fitted as YYYYMMDD, 0 = unknown; NVS key "bfit"
+
+// Days since 1970-01-01 for a calendar date (Howard Hinnant's algorithm).
+int32_t daysFromCivil(int y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + static_cast<int32_t>(doe) - 719468;
+}
+
+int32_t daysOf(uint32_t yyyymmdd) {
+  return daysFromCivil(static_cast<int>(yyyymmdd / 10000), yyyymmdd / 100 % 100, yyyymmdd % 100);
+}
+
+// A real calendar date from 2000 to 2099, as YYYYMMDD.
+bool validDate(uint32_t date) {
+  const unsigned y = date / 10000, m = date / 100 % 100, d = date % 100;
+  if (y < 2000 || y > 2099 || m < 1 || m > 12 || d < 1) {
+    return false;
+  }
+  const int32_t monthDays = daysFromCivil(m == 12 ? y + 1 : y, m == 12 ? 1 : m + 1, 1) - daysFromCivil(y, m, 1);
+  return static_cast<int32_t>(d) <= monthDays;
+}
+
+// "2024-05-10" -> 20240510; 0 if it is not a valid date.
+uint32_t parseDate(const char *text) {
+  unsigned y = 0, m = 0, d = 0;
+  char tail = 0;
+  if (strlen(text) != 10 || sscanf(text, "%4u-%2u-%2u%c", &y, &m, &d, &tail) != 3) {
+    return 0;
+  }
+  const uint32_t date = y * 10000 + m * 100 + d;
+  return validDate(date) ? date : 0;
+}
+
+String formatDate(uint32_t date) {
+  char text[12];
+  snprintf(text, sizeof(text), "%04u-%02u-%02u", static_cast<unsigned>(date / 10000),
+           static_cast<unsigned>(date / 100 % 100), static_cast<unsigned>(date % 100));
+  return text;
+}
+
+// Today's local date as YYYYMMDD, 0 without a clock.
+uint32_t todayDate();
 const BatteryProfile &batteryProfile() { return BATTERY_PROFILES[batteryType]; }
 constexpr time_t REST_SECONDS = 2 * 3600;      // after charging, voltage settles for ~2 h
 constexpr uint32_t CRANK_MARGIN_MV = 300;      // a dip must start this far above the threshold
@@ -304,6 +351,15 @@ QueueHandle_t crankQueue = nullptr;
 
 bool clockReady() {
   return clockWasSet && time(nullptr) >= MIN_TIMESTAMP;
+}
+
+uint32_t todayDate() {
+  const time_t now = time(nullptr);
+  struct tm local{};
+  if (!clockReady() || localtime_r(&now, &local) == nullptr) {
+    return 0;
+  }
+  return (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
 }
 
 bool liveActive() {
@@ -681,12 +737,28 @@ void loadBattery() {
   if (storeReady && nvs_get_u16(store, "bah", &ah) == ESP_OK && capacityValid(ah)) {
     batteryAh = ah;
   }
+  uint32_t fitted = 0;
+  if (storeReady && nvs_get_u32(store, "bfit", &fitted) == ESP_OK && validDate(fitted)) {
+    batteryFitted = fitted;
+  }
   uint16_t weak = batteryProfile().weakMv;
   if (storeReady && nvs_get_u16(store, "weakmv", &weak) == ESP_OK && weak >= 6000 && weak <= 11500) {
     weakCrankMv = weak;
   } else {
     weakCrankMv = batteryProfile().weakMv;
   }
+}
+
+bool saveFitted(uint32_t date) {
+  esp_err_t result = nvs_set_u32(store, "bfit", date);
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  if (result != ESP_OK) {
+    return false;
+  }
+  batteryFitted = date;
+  return true;
 }
 
 bool saveWeakCrank(uint16_t mv) {
@@ -1314,37 +1386,42 @@ void resetCrank() {
   crank.magic = CRANK_MAGIC;
 }
 
-// Loads the stats; the first time, rebuilds them from the captured rows of starts.csv.
+// Rebuilds the stats from the captured rows of starts.csv since the battery was fitted, and saves them.
+void rebuildCrank() {
+  resetCrank();
+  FILE *file = filesystemReady ? fopen(STARTS_VFS_PATH, "r") : nullptr;
+  if (file == nullptr) {
+    saveCrank();
+    return;
+  }
+  char line[128];
+  unsigned added = 0;
+  while (fgets(line, sizeof(line), file) != nullptr) {
+    int year = 0, month = 0, day = 0;
+    char type[12] = "";
+    float before = NAN, min = NAN, after = NAN;
+    unsigned long belowMs = 0;
+    // 2026-12-11T01:57:00+02:00,captured,12.26,9.13,4670,14.81
+    if (sscanf(line, "%4d-%2d-%2d%*[^,],%11[^,],%f,%f,%lu,%f", &year, &month, &day, type, &before, &min,
+               &belowMs, &after) == 8 && strcmp(type, "captured") == 0 && month >= 1 && month <= 12 &&
+        static_cast<uint32_t>(year * 10000 + month * 100 + day) >= batteryFitted) {
+      crankAdd(static_cast<uint16_t>(year * 12 + month - 1), before, min, belowMs, after);
+      ++added;
+    }
+  }
+  fclose(file);
+  Serial.printf("Crank health rebuilt from %u logged starts.\n", added);
+  saveCrank();
+}
+
+// Loads the stats; the first time, rebuilds them from starts.csv.
 void loadCrank() {
   size_t length = sizeof(crank);
   if (storeReady && nvs_get_blob(store, "crank", &crank, &length) == ESP_OK && length == sizeof(crank) &&
       crank.magic == CRANK_MAGIC) {
     return;
   }
-  resetCrank();
-  FILE *file = filesystemReady ? fopen(STARTS_VFS_PATH, "r") : nullptr;
-  if (file == nullptr) {
-    return;
-  }
-  char line[128];
-  unsigned added = 0;
-  while (fgets(line, sizeof(line), file) != nullptr) {
-    int year = 0, month = 0;
-    char type[12] = "";
-    float before = NAN, min = NAN, after = NAN;
-    unsigned long belowMs = 0;
-    // 2026-12-11T01:57:00+02:00,captured,12.26,9.13,4670,14.81
-    if (sscanf(line, "%4d-%2d-%*[^,],%11[^,],%f,%f,%lu,%f", &year, &month, type, &before, &min, &belowMs,
-               &after) == 7 && strcmp(type, "captured") == 0 && month >= 1 && month <= 12) {
-      crankAdd(static_cast<uint16_t>(year * 12 + month - 1), before, min, belowMs, after);
-      ++added;
-    }
-  }
-  fclose(file);
-  if (added) {
-    Serial.printf("Crank health rebuilt from %u logged starts.\n", added);
-    saveCrank();
-  }
+  rebuildCrank();
 }
 
 // "crank" object for /api/health.
@@ -1562,7 +1639,16 @@ void appendBatteryJson(String &body) {
   body += profile.label;
   body += "\",\"capacity_ah\":";
   body += batteryAh ? String(batteryAh) : String("null");
-  body += ",\"flat_v\":";
+  body += ",\"fitted\":";
+  body += batteryFitted ? "\"" + formatDate(batteryFitted) + "\"" : String("null");
+  const uint32_t today = todayDate();
+  body += ",\"age_days\":";
+  body += batteryFitted && today ? String(daysOf(today) - daysOf(batteryFitted)) : String("null");
+  body += ",\"life_years\":[";
+  body += String(profile.lifeMin);
+  body += ',';
+  body += String(profile.lifeMax);
+  body += "],\"flat_v\":";
   body += String(profile.restV[1], 2);
   body += ",\"full_v\":";
   body += String(profile.restV[10], 2);
@@ -1752,6 +1838,8 @@ void publishDiscovery() {
       {"sensor", "alerts", "Alerts", nullptr, nullptr, nullptr, "mdi:alert-outline", false},
       {"sensor", "crank_score", "Cranking score", nullptr, nullptr, "measurement", "mdi:engine-outline", false},
       {"sensor", "crank_health", "Cranking health", nullptr, nullptr, nullptr, "mdi:car-battery", false},
+      {"sensor", "battery_fitted", "Battery fitted", nullptr, "date", nullptr, nullptr, false},
+      {"sensor", "battery_age", "Battery age", "years", nullptr, "measurement", "mdi:calendar-clock", false},
       {"sensor", "firmware", "Firmware", nullptr, nullptr, nullptr, "mdi:chip", true},
       {"sensor", "updated", "Last reading", nullptr, "timestamp", nullptr, nullptr, true},
       {"sensor", "rssi", "Hotspot signal", "dBm", "signal_strength", "measurement", nullptr, true},
@@ -1832,6 +1920,10 @@ void publishState() {
   appendJsonField(body, "last_start_after", jsonNumber(lastStartAfter, 2));
   appendTripsMqtt(body, now);
   appendAlertsMqtt(body);
+  const uint32_t today = todayDate();
+  appendJsonField(body, "battery_fitted", batteryFitted ? "\"" + formatDate(batteryFitted) + "\"" : String("null"));
+  appendJsonField(body, "battery_age", batteryFitted && today
+                  ? String((daysOf(today) - daysOf(batteryFitted)) / 365.25f, 1) : String("null"));
   const int crankScoreNow = crankHealth();
   appendJsonField(body, "crank_score", crankScoreNow >= 0 ? String(crankScoreNow) : String("null"));
   const char *grade = crankGrade(crankScoreNow);
@@ -3322,6 +3414,8 @@ void appendSettingsJson(String &body) {
   body += String(batteryAh);
   body += ",\"weak_crank_v\":";
   body += String(weakCrankMv / 1000.0f, 1);
+  body += ",\"battery_fitted\":";
+  body += batteryFitted ? "\"" + formatDate(batteryFitted) + "\"" : String("null");
   body += '}';
 }
 
@@ -3398,6 +3492,16 @@ void handleWebSettingsPost() {
                       "weak crank alert 6.0-11.5 V.");
     return;
   }
+  uint32_t nextFitted = batteryFitted;
+  if (webServer.hasArg("battery_fitted")) {
+    const String text = webServer.arg("battery_fitted");
+    nextFitted = text.length() ? parseDate(text.c_str()) : 0;
+    const uint32_t today = todayDate();
+    if ((text.length() && nextFitted == 0) || (today && nextFitted > today)) {
+      sendWebError(400, "Battery fitted must be a date from 2000 up to today, or empty if unknown.");
+      return;
+    }
+  }
   uint16_t nextAh = batteryAh;
   field("capacity_ah", 1, nextAh);
   if (!ok || !capacityValid(nextAh)) {
@@ -3423,6 +3527,14 @@ void handleWebSettingsPost() {
       simulatedSleepActive = false;  // end an idle period; sleep after the next cycle
     }
     Serial.printf("Deep sleep %s.\n", nextSleep ? "on" : "off");
+  }
+  if (nextFitted != batteryFitted) {
+    if (!saveFitted(nextFitted)) {
+      sendWebError(500, "Cannot save the battery date.");
+      return;
+    }
+    rebuildCrank();  // count only this battery's starts
+    mqttStatePending = true;
   }
   if (nextWeak != weakCrankMv) {
     if (!saveWeakCrank(nextWeak)) {
@@ -3622,16 +3734,21 @@ void startWifi() {
   webServer.on("/api/settings", HTTP_GET, handleWebSettingsGet);
   webServer.on("/api/settings", HTTP_POST, handleWebSettingsPost);
   webServer.on("/api/calibrate", HTTP_POST, handleWebCalibrate);
-  webServer.on("/api/crank/reset", HTTP_POST, []() {
+  webServer.on("/api/crank/reset", HTTP_POST, []() {  // a new battery was fitted today
+    const uint32_t today = todayDate();
+    if (today == 0) {
+      sendWebError(409, "Set the clock first, or enter the date under Battery fitted.");
+      return;
+    }
     resetCrank();
-    if (!saveCrank()) {
-      sendWebError(500, "Cannot save crank health.");
+    if (!saveFitted(today) || !saveCrank()) {
+      sendWebError(500, "Cannot save the new battery.");
       return;
     }
     mqttStatePending = true;
-    Serial.println("Crank health reset for a new battery.");
+    Serial.println("New battery fitted today; crank health reset.");
     webServer.sendHeader("Cache-Control", "no-store");
-    webServer.send(200, "text/plain", "Reset. The next 20 captured starts become the new battery's reference.");
+    webServer.send(200, "text/plain", "Fitted today. The next 20 captured starts become the new battery's reference.");
   });
   webServer.on("/api/logs/clear", HTTP_POST, handleWebClearLogs);
   webServer.on("/api/format", HTTP_POST, handleWebFormat);

@@ -92,7 +92,7 @@
   const latestReadingTime = () => readingTimes(1, Date.now())[0];
 
   // ---- sample data per endpoint ----
-  const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true, weak_crank_v: 8.8,
+  const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true, weak_crank_v: 8.8, battery_fitted: '2023-05-10',
                     battery_type: 'agm', capacity_ah: 105};
   const profiles = {
     agm: {label: 'AGM', low: 13.6, high: 15.5, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
@@ -117,7 +117,9 @@
     const v = restingVoltage(latestReadingTime());
     const charge = soc(v);
     return {type: settings.battery_type, type_label: profile().label, capacity_ah: settings.capacity_ah || null,
-            flat_v: profile().rest[1], full_v: profile().rest[10],
+            flat_v: profile().rest[1], full_v: profile().rest[10], fitted: settings.battery_fitted,
+            age_days: settings.battery_fitted ? Math.floor((Date.now() - Date.parse(settings.battery_fitted)) / DAY) : null,
+            life_years: {agm: [5, 7], efb: [4, 6], flooded: [3, 5], lifepo4: [8, 10]}[settings.battery_type],
             state: 'rested', soc: charge,
             ah_to_full: settings.capacity_ah ? Math.round((100 - charge) / 100 * settings.capacity_ah) : null,
             rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v};
@@ -369,6 +371,7 @@
             settings.battery_type = type;
           }
           if (form.has('capacity_ah')) settings.capacity_ah = n('capacity_ah');
+          if (form.has('battery_fitted')) settings.battery_fitted = form.get('battery_fitted') || null;
         }
         return json(settings);
       case '/api/calibrate':

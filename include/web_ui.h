@@ -393,11 +393,12 @@ footer.container { padding-block: 0; }
 <option value="agm">AGM</option><option value="efb">EFB</option><option value="flooded">Standard (flooded)</option><option value="lifepo4">Lithium (LiFePO4)</option>
 </select></span></label>
 <label for="set-capacity">Capacity<span class="field"><input id="set-capacity" name="capacity_ah" type="number" min="2" max="250" step="1" inputmode="numeric" placeholder="unknown"><span>Ah</span></span></label>
+<label for="set-fitted">Battery fitted<span class="field"><input id="set-fitted" name="battery_fitted" type="date" min="2000-01-01"></span></label>
 <button id="battery-save" class="btn btn--primary" type="submit">Save battery</button>
-<button id="crank-reset" class="btn" type="button">New battery fitted</button>
+<button id="crank-reset" class="btn" type="button">New battery fitted today</button>
 </form>
 <p id="battery-message" class="message" role="status"></p>
-<p class="meta">Printed on the battery label, e.g. "AGM 105Ah". A label in Wh: divide by 12.8 for lithium (51.2 Wh is 4 Ah). The type sets the charge table, the normal charging range and the default warning and crank levels; the capacity turns the parked drain into an estimate in mA.</p>
+<p class="meta">Printed on the battery label, e.g. "AGM 105Ah". A label in Wh: divide by 12.8 for lithium (51.2 Wh is 4 Ah). The type sets the charge table, the normal charging range and the default warning and crank levels; the capacity turns the parked drain into an estimate in mA. The fitted date gives the battery's age, and cranking health counts only the starts since then.</p>
 </section>
 <section class="card" aria-labelledby="monitor-title">
 <h3 id="monitor-title">Monitoring</h3>
@@ -453,6 +454,7 @@ footer.container { padding-block: 0; }
 <section class="card" aria-labelledby="crank-title">
 <h3 id="crank-title">Cranking health</h3>
 <dl class="card__figure"><dt>Recent starts against this battery's own</dt><dd id="crank-value" class="figure-lg">--</dd></dl>
+<p id="crank-age"></p>
 <p id="crank-note">Loading</p>
 <p id="crank-trend"></p>
 <div class="log-scroll" id="crank-months-wrap" hidden>
@@ -1326,6 +1328,25 @@ const weakCrankV = () => healthData.health && healthData.health.crank ? healthDa
 const CRANK_GRADES = {good: ['Good', 'good'], weak: ['Weak', 'caution'], replace: ['Replace soon', 'bad']};
 function renderCrank(k) {
   if (!k) return;
+  const b = healthData.health.battery || {};
+  if (b.fitted) {
+    const years = b.age_days / 365.25;
+    const age = b.age_days === null ? '' : years < 1 ? ` · ${Math.round(b.age_days / 30.4)} months old` : ` · ${years.toFixed(1)} years old`;
+    const [lo, hi] = b.life_years;
+    const fitted = new Intl.DateTimeFormat('en-GB', {day: 'numeric', month: 'short', year: 'numeric'}).format(new Date(`${b.fitted}T12:00`));
+    let note = `Fitted ${fitted}${age}. ${b.type === 'flooded' ? 'Standard batteries' : `${b.type_label} batteries`} usually last ${lo} to ${hi} years.`;
+    let tone = '';
+    if (b.age_days !== null && years >= lo && (k.grade === 'weak' || k.grade === 'replace')) {
+      note += ' Old and cranking weakly: plan a replacement before winter.';
+      tone = 'bad';
+    } else if (b.age_days !== null && years >= hi) {
+      note += ' Past its usual life: watch the cranking score.';
+      tone = 'caution';
+    }
+    setText('crank-age', note, tone);
+  } else {
+    setText('crank-age', 'Set the date the battery was fitted in Settings → Battery to see its age.');
+  }
   const monthName = ym => new Intl.DateTimeFormat('en-GB', {month: 'short', year: 'numeric'}).format(new Date(`${ym}-15`));
   if (k.grade) {
     const [label, tone] = CRANK_GRADES[k.grade];
@@ -1775,6 +1796,8 @@ async function loadSettings() {
     const bform = byId('battery-form');
     bform.battery_type.value = cfg.battery_type;
     bform.capacity_ah.value = cfg.capacity_ah || '';
+    bform.battery_fitted.value = cfg.battery_fitted || '';
+    bform.battery_fitted.max = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
     byId('cal-factor').textContent = cfg.calibration.toFixed(4);
   } catch (error) {
     byId('settings-message').className = 'message error';
@@ -1821,11 +1844,12 @@ byId('settings-form').addEventListener('submit', event => {
   }, () => 'Settings saved. New timing applies from the next cycle.');
 });
 byId('crank-reset').addEventListener('click', async () => {
-  if (!confirm('Start cranking health over for a new battery? The scores and monthly history are cleared, and the next 20 captured starts become the reference.')) return;
+  if (!confirm('Record a new battery fitted today? Cranking scores and monthly history start over, and the next 20 captured starts become the reference.')) return;
   const message = byId('battery-message');
   try {
     message.className = 'message success';
     message.textContent = await request('/api/crank/reset', {method: 'POST'});
+    loadSettings();
     refreshHealth();
   } catch (error) {
     message.className = 'message error';
@@ -1842,7 +1866,7 @@ byId('battery-form').addEventListener('submit', event => {
     return;
   }
   postForm(byId('battery-save'), byId('battery-message'), '/api/settings',
-    {battery_type: form.battery_type.value, capacity_ah: ah || '0'},
+    {battery_type: form.battery_type.value, capacity_ah: ah || '0', battery_fitted: form.battery_fitted.value},
     cfg => {
       loadSettings();  // the warning and crank levels follow the type
       return `Saved: ${form.battery_type.selectedOptions[0].text}${cfg.capacity_ah ? `, ${cfg.capacity_ah} Ah` : ''}. Warning ${cfg.low_warn_v.toFixed(2)} V, crank threshold ${cfg.crank_v.toFixed(1)} V.`;
