@@ -259,7 +259,7 @@ footer.container { padding-block: 0; }
 <body>
 <header class="bar">
 <div class="container bar__in">
-<div class="bar__title"><h1>Car battery monitor</h1><p class="sub">On the CarBatteryMonitor Wi-Fi</p></div>
+<div class="bar__title"><h1 id="car-title">Car battery monitor</h1><p id="car-sub" class="sub">On the CarBatteryMonitor Wi-Fi</p></div>
 <nav class="tabs" aria-label="Views"><a class="tab" href="#overview" data-view="overview" aria-current="page">Overview</a><a class="tab" href="#health" data-view="health">Health</a><a class="tab" href="#live" data-view="live">Live</a><a class="tab" href="#settings" data-view="settings">Settings</a></nav>
 <span id="connection" class="chip" role="status">Connecting</span>
 </div>
@@ -346,6 +346,7 @@ footer.container { padding-block: 0; }
 <h3 id="conn-title">Connections</h3>
 <p id="conn-warning" class="caution" role="status"></p>
 <form id="conn-form" class="form" novalidate>
+<label for="conn-car">Car name<span class="field"><input id="conn-car" name="car_name" type="text" maxlength="24" autocomplete="off" placeholder="not set"></span></label>
 <label for="conn-ap">Board Wi-Fi password<span class="field"><input id="conn-ap" name="ap_password" type="password" minlength="8" maxlength="63" autocomplete="new-password" placeholder="unchanged"></span></label>
 <label for="conn-ssid">Phone hotspot name<span class="field"><input id="conn-ssid" name="hotspot_ssid" type="text" maxlength="32" autocomplete="off" placeholder="off"></span></label>
 <label for="conn-hpass">Hotspot password<span class="field"><input id="conn-hpass" name="hotspot_password" type="password" maxlength="63" autocomplete="new-password"></span></label>
@@ -589,10 +590,30 @@ async function request(path, {timeout = 4000, ...options} = {}) {
     clearTimeout(timer);
   }
 }
+// ---- which car this board is in ----
+const car = {name: null, slug: 'car', ap: 'CarBatteryMonitor'};
+function carSlug(name) {
+  const slug = name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 20).replace(/-+$/, '');
+  return slug || 'car';
+}
+function showCar(status) {
+  if (status.car_name === undefined || (status.car_name === car.name && status.ap_name === car.ap)) return;
+  car.name = status.car_name;
+  car.slug = status.car_slug;
+  car.ap = status.ap_name;
+  byId('car-title').textContent = car.name || 'Car battery monitor';
+  byId('car-sub').textContent = car.name ? `Battery monitor · ${car.ap} Wi-Fi` : `On the ${car.ap} Wi-Fi`;
+  document.title = car.name ? `${car.name} · battery monitor` : 'Car battery monitor';
+  // Downloads are named after the car, e.g. audi-sq7-voltages.csv.
+  document.querySelectorAll('a[download]').forEach(link => {
+    link.download = `${car.slug}-${link.getAttribute('href').slice(1)}`;
+  });
+}
 async function refreshStatus() {
   try {
     const status = JSON.parse(await request('/api/status'));
     if (!Object.hasOwn(phases, status.state)) throw new Error('Invalid status received');
+    showCar(status);
     byId('connection').textContent = 'Online';
     byId('connection').dataset.state = 'online';
     showVolts('voltage', status.voltage_v);
@@ -1037,7 +1058,7 @@ byId('live-download').addEventListener('click', () => {
   }
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], {type: 'text/csv'}));
-  link.download = 'live-voltage.csv';
+  link.download = `${car.slug}-live-voltage.csv`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 });
@@ -1598,6 +1619,8 @@ async function loadConnections() {
     form.mqtt_password.value = '';
     form.mqtt_password.placeholder = c.mqtt_password_set ? 'saved' : 'none';
     form.ap_password.value = '';
+    form.car_name.value = c.car_name;
+    form.car_name.dataset.saved = c.car_name;
     byId('conn-warning').textContent = c.ap_password_default
       ? `The ${c.ap_name} Wi-Fi uses the default password from the instructions. Set your own so nobody nearby can change the board.` : '';
   } catch (error) {
@@ -1607,7 +1630,12 @@ async function loadConnections() {
 byId('conn-form').addEventListener('submit', async event => {
   event.preventDefault();
   const form = event.target;
-  const fields = {hotspot_ssid: form.hotspot_ssid.value.trim(), mqtt_host: form.mqtt_host.value.trim(),
+  const carName = form.car_name.value.trim();
+  if (/["\\]/.test(carName)) {
+    showMessage('conn-message', 'The car name cannot contain quotes or backslashes.', 'error');
+    return;
+  }
+  const fields = {car_name: carName, hotspot_ssid: form.hotspot_ssid.value.trim(), mqtt_host: form.mqtt_host.value.trim(),
     mqtt_port: form.mqtt_port.value, mqtt_tls: form.mqtt_tls.checked ? '1' : '0', mqtt_user: form.mqtt_user.value.trim()};
   for (const name of ['ap_password', 'hotspot_password', 'mqtt_password']) {
     if (form[name].value) fields[name] = form[name].value;
@@ -1616,7 +1644,11 @@ byId('conn-form').addEventListener('submit', async event => {
     showMessage('conn-message', 'The board Wi-Fi password needs at least 8 characters.', 'error');
     return;
   }
-  if (!confirm(fields.ap_password ? 'Save and restart? Reconnect to the board Wi-Fi with the new password.' : 'Save and restart the board?')) return;
+  const newAp = carName ? `CarBatteryMonitor-${carSlug(carName).slice(0, 14).replace(/-+$/, '')}` : 'CarBatteryMonitor';
+  const notes = [];
+  if (carName !== form.car_name.dataset.saved && newAp !== car.ap) notes.push(`The board Wi-Fi becomes ${newAp}.`);
+  if (fields.ap_password) notes.push('It uses the new password.');
+  if (!confirm(notes.length ? `Save and restart? ${notes.join(' ')} Reconnect to it afterwards.` : 'Save and restart the board?')) return;
   const button = byId('conn-save');
   button.disabled = true;
   showMessage('conn-message', 'Saving…');

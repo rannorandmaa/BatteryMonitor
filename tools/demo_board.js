@@ -114,7 +114,8 @@
   function status() {
     const e = elapsed();
     return {
-      state: 'monitoring', timezone: TZ, local_time: displayLocal(Date.now()),
+      state: 'monitoring', car_name: 'Demo car', car_slug: 'demo-car', ap_name: 'CarBatteryMonitor-demo-car',
+      timezone: TZ, local_time: displayLocal(Date.now()),
       voltage_v: Number(restingVoltage(latestReadingTime()).toFixed(3)),
       measurement_age_s: e % 10, filesystem_ready: true, logging_failed: false,
       uptime_s: uptimeOffset + e, sleep_in_s: 60 - ((uptimeOffset + e) % 60), next_check_in_s: 10 - (e % 10),
@@ -237,7 +238,7 @@
   function network() {
     const e = elapsed();
     return {
-      ap: {name: 'CarBatteryMonitor', address: '192.168.4.1', clients: 1},
+      ap: {name: 'CarBatteryMonitor-demo-car', address: '192.168.4.1', clients: 1},
       hotspot: {configured: true, name: 'Car hotspot', state: 'connected', address: '192.168.43.27',
                 rssi: -50 - Math.round(hash(Math.floor(e / 5)) * 6), connected_s: uptimeOffset + e - 4,
                 retry_s: null, clock_synced_s: uptimeOffset + e - 3},
@@ -342,7 +343,7 @@
       case '/api/firmware': return text('Not available in the demo: there is no board to update.', 403);
       case '/api/connections':
         if (method === 'POST') return text('Not available in the demo: the sample board keeps its connections.', 403);
-        return json({ap_name: 'CarBatteryMonitor', ap_password_default: false, hotspot_ssid: 'Car hotspot',
+        return json({car_name: 'Demo car', ap_name: 'CarBatteryMonitor-demo-car', ap_password_default: false, hotspot_ssid: 'Car hotspot',
                      hotspot_password_set: true, mqtt_host: 'mqtt.example.com', mqtt_port: 8883, mqtt_tls: true,
                      mqtt_user: 'car', mqtt_password_set: true});
       case '/api/logs/clear':

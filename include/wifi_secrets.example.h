@@ -6,6 +6,9 @@
 // and later firmware (including GitHub releases, which are built without this file)
 // keeps them. Without this file the board Wi-Fi password is "batterymonitor".
 
+// Name of the car this board is in, e.g. "Audi SQ7" (up to 24 characters).
+// #define CAR_NAME ""
+
 // Board Wi-Fi (CarBatteryMonitor) password, 8-63 characters.
 constexpr char AP_PASSWORD[] = "";
 

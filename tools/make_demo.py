@@ -29,7 +29,7 @@ def main() -> None:
         '<meta name="description" content="Live voltage, monitoring state and recent logs from the car battery monitor on its local Wi-Fi.">',
         '<meta name="description" content="Demo of the car battery monitor dashboard with sample data: voltage, battery health, engine starts and live view.">',
     )
-    page = replace_once(page, '<p class="sub">On the CarBatteryMonitor Wi-Fi</p>', '<p class="sub">Demo with sample data</p>')
+    page = replace_once(page, '<p id="car-sub" class="sub">On the CarBatteryMonitor Wi-Fi</p>', '<p id="car-sub" class="sub">Demo with sample data</p>')
     # The fake board must be in place before the dashboard script runs.
     head, sep, tail = page.rpartition("<script>")
     if not sep:

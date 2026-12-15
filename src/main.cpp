@@ -68,6 +68,9 @@
 #ifndef MQTT_TLS
 #define MQTT_TLS 0
 #endif
+#ifndef CAR_NAME
+#define CAR_NAME ""
+#endif
 #ifndef MQTT_BASE_TOPIC
 #define MQTT_BASE_TOPIC "car_battery"
 #endif
@@ -125,7 +128,7 @@ constexpr char TRIPS_PATH[] = "/trips.csv";
 constexpr char TRIPS_VFS_PATH[] = "/littlefs/trips.csv";
 constexpr char TRIPS_HEADER[] = "timestamp_local,type,minutes,peak_v,avg_v,before_v\n";
 constexpr char UTC_BACKUP_VFS_PATH[] = "/littlefs/voltages-utc.csv";
-constexpr char AP_NAME[] = "CarBatteryMonitor";
+constexpr char AP_PREFIX[] = "CarBatteryMonitor";
 constexpr char TIMEZONE_NAME[] = "Europe/Tallinn";
 constexpr char TIMEZONE_RULES[] = "EET-2EEST,M3.5.0/3,M10.5.0/4";
 
@@ -507,6 +510,107 @@ void loadNetConfig() {
   }
 }
 
+// ---- car name (NVS key "car"): tells boards in different cars apart ----
+constexpr size_t CAR_NAME_MAX = 48;       // bytes: 24 characters, accented ones take two
+constexpr size_t CAR_NAME_CHARS = 24;
+char carName[CAR_NAME_MAX + 1] = "";  // "" = unnamed
+char carSlug[CAR_NAME_MAX + 1] = "car";  // lowercase letters and digits joined by '-'
+char apName[33] = "CarBatteryMonitor";
+
+// Allowed: printable characters except quotes and backslashes, which would break JSON.
+bool validCarName(const char *text) {
+  if (strlen(text) > CAR_NAME_MAX) {
+    return false;
+  }
+  size_t characters = 0;
+  for (const char *p = text; *p; ++p) {
+    const uint8_t c = static_cast<uint8_t>(*p);
+    if (c < 0x20 || c == 0x7f || c == '"' || c == '\\') {
+      return false;
+    }
+    if ((c & 0xC0) != 0x80) {
+      ++characters;  // UTF-8 continuation bytes are part of the previous character
+    }
+  }
+  return characters <= CAR_NAME_CHARS;
+}
+
+// Plain letter for a common accented Latin letter in UTF-8 (Š -> s, õ -> o), else 0.
+// Matches what the dashboard gets from Unicode NFD.
+char foldLatin(uint8_t lead, uint8_t next) {
+  if (lead == 0xC3) {
+    const uint8_t c = next & ~0x20;  // upper and lower case share these
+    if (c >= 0x80 && c <= 0x85) return 'a';
+    if (c == 0x87) return 'c';
+    if (c >= 0x88 && c <= 0x8B) return 'e';
+    if (c >= 0x8C && c <= 0x8F) return 'i';
+    if (c == 0x91) return 'n';
+    if (c >= 0x92 && c <= 0x96) return 'o';
+    if (c >= 0x99 && c <= 0x9C) return 'u';
+    if (c == 0x9D || next == 0xBF) return 'y';
+  }
+  if (lead == 0xC4 && (next == 0x8C || next == 0x8D)) return 'c';
+  if (lead == 0xC5 && (next == 0xA0 || next == 0xA1)) return 's';
+  if (lead == 0xC5 && (next == 0xBD || next == 0xBE)) return 'z';
+  return 0;
+}
+
+void applyCarName() {
+  size_t n = 0;
+  for (const char *p = carName; *p && n < 20; ++p) {
+    char c = *p;
+    const char folded = p[1] ? foldLatin(static_cast<uint8_t>(p[0]), static_cast<uint8_t>(p[1])) : 0;
+    if (folded) {
+      c = folded;
+      ++p;
+    }
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+      carSlug[n++] = c;
+    } else if (c >= 'A' && c <= 'Z') {
+      carSlug[n++] = static_cast<char>(c - 'A' + 'a');
+    } else if (n > 0 && carSlug[n - 1] != '-') {
+      carSlug[n++] = '-';
+    }
+  }
+  while (n > 0 && carSlug[n - 1] == '-') {
+    --n;
+  }
+  carSlug[n] = '\0';
+  if (n == 0) {
+    copyText(carSlug, sizeof(carSlug), "car");
+    copyText(apName, sizeof(apName), AP_PREFIX);
+  } else {
+    // Wi-Fi names have at most 32 characters: keep 14 of the slug, without a trailing dash.
+    char shortSlug[15];
+    copyText(shortSlug, sizeof(shortSlug), carSlug);
+    for (size_t i = strlen(shortSlug); i > 0 && shortSlug[i - 1] == '-'; --i) {
+      shortSlug[i - 1] = '\0';
+    }
+    snprintf(apName, sizeof(apName), "%s-%s", AP_PREFIX, shortSlug);
+  }
+}
+
+void loadCarName() {
+  size_t length = sizeof(carName);
+  if (!storeReady || nvs_get_str(store, "car", carName, &length) != ESP_OK || !validCarName(carName)) {
+    copyText(carName, sizeof(carName), validCarName(CAR_NAME) ? CAR_NAME : "");
+  }
+  applyCarName();
+}
+
+bool saveCarName(const char *name) {
+  esp_err_t result = nvs_set_str(store, "car", name);
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  if (result != ESP_OK) {
+    return false;
+  }
+  copyText(carName, sizeof(carName), name);
+  applyCarName();
+  return true;
+}
+
 bool hotspotEnabled() { return net.hotspotSsid[0] != '\0'; }
 bool mqttEnabled() { return hotspotEnabled() && net.mqttHost[0] != '\0'; }
 
@@ -730,7 +834,8 @@ void printHelp() {
   Serial.println("DUMP - print CSV between BEGIN CSV and END CSV");
   Serial.println("FORMAT ERASE - erase ALL stored logs and initialize flash");
   Serial.println("HELP - show commands");
-  Serial.println("Password-protected Wi-Fi: CarBatteryMonitor; dashboard: http://192.168.4.1");
+  Serial.printf("Car: %s. Password-protected Wi-Fi: %s; dashboard: http://192.168.4.1\n",
+                carName[0] ? carName : "(no name)", apName);
   Serial.println("Reset to access commands. Saved clock resumes automatically after power loss.");
 }
 
@@ -1309,13 +1414,21 @@ void publishDiscovery() {
       {"sensor", "rssi", "Hotspot signal", "dBm", "signal_strength", "measurement", nullptr, true},
       {"binary_sensor", "online", "Awake", nullptr, "connectivity", nullptr, nullptr, true},
   };
+  // Entity ids like sensor.audi_sq7_battery_voltage; unnamed boards keep sensor.car_battery_voltage.
+  char objectPrefix[CAR_NAME_MAX + 1];
+  copyText(objectPrefix, sizeof(objectPrefix), carSlug);
+  for (char *p = objectPrefix; *p; ++p) {
+    if (*p == '-') {
+      *p = '_';
+    }
+  }
   char topic[128];
   char payload[768];
   for (const Entity &e : entities) {
     snprintf(topic, sizeof(topic), "%s/%s/%s/%s/config", DISCOVERY_PREFIX, e.component, deviceId, e.key);
     int n = snprintf(payload, sizeof(payload),
-                     "{\"name\":\"%s\",\"unique_id\":\"%s_%s\",\"object_id\":\"car_battery_%s\"",
-                     e.name, deviceId, e.key, e.key);
+                     "{\"name\":\"%s\",\"unique_id\":\"%s_%s\",\"object_id\":\"%s_battery_%s\"",
+                     e.name, deviceId, e.key, objectPrefix, e.key);
     if (strcmp(e.key, "online") == 0) {
       n += snprintf(payload + n, sizeof(payload) - n,
                     ",\"state_topic\":\"%s\",\"payload_on\":\"online\",\"payload_off\":\"offline\"",
@@ -1330,9 +1443,9 @@ void publishDiscovery() {
     if (e.icon) n += snprintf(payload + n, sizeof(payload) - n, ",\"icon\":\"%s\"", e.icon);
     if (e.diagnostic) n += snprintf(payload + n, sizeof(payload) - n, ",\"entity_category\":\"diagnostic\"");
     n += snprintf(payload + n, sizeof(payload) - n,
-                  ",\"device\":{\"identifiers\":[\"%s\"],\"name\":\"Car battery\","
+                  ",\"device\":{\"identifiers\":[\"%s\"],\"name\":\"%s battery\","
                   "\"manufacturer\":\"DIY\",\"model\":\"ESP32-C3 battery monitor\"}}",
-                  deviceId);
+                  deviceId, carName[0] ? carName : "Car");
     if (n >= static_cast<int>(sizeof(payload)) || !mqtt.publish(topic, payload, true)) {
       Serial.printf("ERROR: MQTT discovery for %s failed.\n", e.key);
     }
@@ -1347,6 +1460,7 @@ void publishState() {
   const char *state = batteryState(now);
   const float drain = drainRate();
   String body = "{";
+  appendJsonField(body, "car", String("\"") + carName + "\"");
   appendJsonField(body, "voltage", String(lastVoltage, 3));
   appendJsonField(body, "state", String('"') + state + '"');
   appendJsonField(body, "soc", strcmp(state, "rested") == 0 ? String(stateOfCharge(lastVoltage), 0) : String("null"));
@@ -2139,6 +2253,19 @@ void sendJson(const String &body) {
   webServer.send(200, "application/json", body);
 }
 
+String jsonString(const char *text) {
+  String out = "\"";
+  for (const char *p = text; *p; ++p) {
+    if (*p == '"' || *p == '\\') {
+      out += '\\';
+    }
+    if (static_cast<uint8_t>(*p) >= 0x20) {
+      out += *p;
+    }
+  }
+  return out + '"';
+}
+
 void handleWebStatus() {
   const bool validClock = clockReady();
   char localTime[40] = {};
@@ -2155,7 +2282,13 @@ void handleWebStatus() {
   body.reserve(768);
   body = "{\"state\":\"";
   body += state;
-  body += "\",\"timezone\":\"";
+  body += "\",\"car_name\":";
+  body += jsonString(carName);
+  body += ",\"car_slug\":";
+  body += jsonString(carSlug);
+  body += ",\"ap_name\":";
+  body += jsonString(apName);
+  body += ",\"timezone\":\"";
   body += TIMEZONE_NAME;
   body += "\",\"local_time\":";
   if (validClock) {
@@ -2204,18 +2337,6 @@ void handleWebStatus() {
   sendJson(body);
 }
 
-String jsonString(const char *text) {
-  String out = "\"";
-  for (const char *p = text; *p; ++p) {
-    if (*p == '"' || *p == '\\') {
-      out += '\\';
-    }
-    if (static_cast<uint8_t>(*p) >= 0x20) {
-      out += *p;
-    }
-  }
-  return out + '"';
-}
 
 String secondsAgo(uint32_t sinceMs, bool valid) {
   return valid ? String((millis() - sinceMs) / 1000) : String("null");
@@ -2225,7 +2346,7 @@ String secondsAgo(uint32_t sinceMs, bool valid) {
 void handleWebNetwork() {
   const uint32_t now = millis();
   String body = "{\"ap\":{\"name\":";
-  body += jsonString(AP_NAME);
+  body += jsonString(apName);
   body += ",\"address\":\"192.168.4.1\",\"clients\":";
   body += String(WiFi.softAPgetStationNum());
   body += "},\"hotspot\":{\"configured\":";
@@ -2393,8 +2514,10 @@ void handleFirmwareUploadDone() {
 }
 
 void handleWebConnectionsGet() {
-  String body = "{\"ap_name\":";
-  body += jsonString(AP_NAME);
+  String body = "{\"car_name\":";
+  body += jsonString(carName);
+  body += ",\"ap_name\":";
+  body += jsonString(apName);
   body += ",\"ap_password_default\":";
   body += strcmp(net.apPassword, DEFAULT_AP_PASSWORD) == 0 ? "true" : "false";
   body += ",\"hotspot_ssid\":";
@@ -2469,11 +2592,22 @@ void handleWebConnectionsPost() {
   if (webServer.hasArg("mqtt_tls")) {
     next.mqttTls = webServer.arg("mqtt_tls") == "1";
   }
+  const bool carGiven = webServer.hasArg("car_name");
+  String car = webServer.arg("car_name");
+  car.trim();
+  if (carGiven && !validCarName(car.c_str())) {
+    sendWebError(400, "The car name can have up to 24 characters, without quotes or backslashes.");
+    return;
+  }
   const NetConfig previous = net;
   net = next;
   if (!saveNetConfig()) {
     net = previous;
     sendWebError(500, "Cannot save the settings.");
+    return;
+  }
+  if (carGiven && car != carName && !saveCarName(car.c_str())) {
+    sendWebError(500, "Cannot save the car name.");
     return;
   }
   webServer.sendHeader("Cache-Control", "no-store");
@@ -2885,6 +3019,8 @@ bool streamFilePart(const char *path, size_t skip) {
 void sendDownloadHeaders(const char *filename, size_t length) {
   webServer.sendHeader("Cache-Control", "no-store");
   String disposition = "attachment; filename=";
+  disposition += carSlug;
+  disposition += '-';
   disposition += filename;
   webServer.sendHeader("Content-Disposition", disposition);
   webServer.setContentLength(length);
@@ -2932,8 +3068,9 @@ void sendFileDownload(const char *path, const char *vfsPath, const char *filenam
 void startWifi() {
   const IPAddress address(192, 168, 4, 1);
   const IPAddress mask(255, 255, 255, 0);
+  WiFi.setHostname((String("battery-") + carSlug).c_str());  // how the phone hotspot lists it
   if (!WiFi.mode(hotspotEnabled() ? WIFI_AP_STA : WIFI_AP) || !WiFi.softAPConfig(address, address, mask) ||
-      !WiFi.softAP(AP_NAME, net.apPassword)) {
+      !WiFi.softAP(apName, net.apPassword)) {
     Serial.println("ERROR: Cannot start Wi-Fi access point; serial monitoring remains available.");
     if (!WiFi.mode(WIFI_OFF)) {
       Serial.println("ERROR: Cannot turn off Wi-Fi after access point failure.");
@@ -2970,7 +3107,7 @@ void startWifi() {
   webServer.onNotFound([]() { sendWebError(404, "Not found."); });
   webServer.begin();
   wifiReady = true;
-  Serial.println("Password-protected Wi-Fi CarBatteryMonitor ready: http://192.168.4.1");
+  Serial.printf("Password-protected Wi-Fi %s ready: http://192.168.4.1\n", apName);
   setupMqtt();
   startHotspot();
 }
@@ -3026,6 +3163,7 @@ void setup() {
   openStore();
   loadConfig();
   loadNetConfig();
+  loadCarName();
   loadOtaInterval();
   loadDeepSleep();
   loadHealth();

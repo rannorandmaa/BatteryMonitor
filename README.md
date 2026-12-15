@@ -126,6 +126,18 @@ Set the hotspot and MQTT server in **Settings → Connections** (or, before the 
 
 State is retained on `car_battery/<id>/state`, so Home Assistant keeps the last values while the board sleeps. The **Awake** entity shows when it is online, which is about 1 minute in every 11 with the default settings. If the hotspot is missing, the board tries for 20 s and then again every 2 minutes.
 
+## Several cars
+
+Give each board its car's name in **Settings → Connections → Car name**, for example "Audi SQ7". The name then shows up in a few places:
+
+- **Board Wi-Fi:** `CarBatteryMonitor-audi-sq7`, so boards parked side by side are easy to tell apart.
+- **Dashboard:** the header and the browser tab.
+- **Downloads:** files like `audi-sq7-voltages.csv` and `audi-sq7-trips.csv`.
+- **Phone hotspot:** the board appears as `battery-audi-sq7`.
+- **Home Assistant:** each board is its own device, "Audi SQ7 battery", with entities such as `sensor.audi_sq7_battery_voltage`. The MQTT state carries `"car": "Audi SQ7"`, and topics use the board's hardware ID (`car_battery/car_battery_a1b2c3/state`), so they stay the same if you rename the car.
+
+Name the car before Home Assistant first sees the board: Home Assistant keeps the entity IDs it created first and only updates the device name. Accented letters become plain ones in the Wi-Fi name and file names (Škoda becomes `skoda`). To name a board before its first boot, set `CAR_NAME` in `include/wifi_secrets.h`.
+
 ## Firmware updates
 
 Release builds update themselves from this repository's [GitHub releases](https://github.com/rannorandmaa/BatteryMonitor/releases). While the phone hotspot gives internet, the board checks every 6 hours; change the interval (1 hour to 1 week) in **Settings → Firmware**. When a newer version is out, it installs `firmware.bin` once the car is parked and restarts. Logs, settings and network settings are kept. The download is checked against the GitHub root certificates in `include/github_roots.h`, and the board verifies the image before it switches to it.
