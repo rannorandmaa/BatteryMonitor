@@ -95,9 +95,10 @@
   const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true,
                     battery_type: 'agm', capacity_ah: 105};
   const profiles = {
-    agm: {label: 'AGM', low: 13.6, high: 15.5, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
-    efb: {label: 'EFB', low: 13.6, high: 15.3, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
-    flooded: {label: 'Standard (flooded)', low: 13.5, high: 15.2, rest: [11.89, 11.98, 12.06, 12.15, 12.24, 12.32, 12.40, 12.48, 12.55, 12.62, 12.68]}
+    agm: {label: 'AGM', low: 13.6, high: 15.5, warn: 12.0, crank: 11.5, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
+    efb: {label: 'EFB', low: 13.6, high: 15.3, warn: 12.0, crank: 11.5, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
+    flooded: {label: 'Standard (flooded)', low: 13.5, high: 15.2, warn: 12.0, crank: 11.5, rest: [11.89, 11.98, 12.06, 12.15, 12.24, 12.32, 12.40, 12.48, 12.55, 12.62, 12.68]},
+    lifepo4: {label: 'Lithium (LiFePO4)', low: 13.9, high: 14.8, warn: 12.8, crank: 12.0, flat: true, rest: [10.00, 12.00, 12.80, 12.90, 13.00, 13.05, 13.10, 13.20, 13.30, 13.40, 13.60]}
   };
   const profile = () => profiles[settings.battery_type];
   const soc = v => {
@@ -110,12 +111,13 @@
   };
   const drainMa = vPerDay => {
     const t = profile().rest;
-    return settings.capacity_ah ? Math.round(vPerDay / (t[10] - t[0]) * settings.capacity_ah * 1000 / 24) : null;
+    return settings.capacity_ah && !profile().flat ? Math.round(vPerDay / (t[10] - t[0]) * settings.capacity_ah * 1000 / 24) : null;
   };
   function battery() {
     const v = restingVoltage(latestReadingTime());
     const charge = soc(v);
     return {type: settings.battery_type, type_label: profile().label, capacity_ah: settings.capacity_ah || null,
+            flat_v: profile().rest[1], full_v: profile().rest[10],
             state: 'rested', soc: charge,
             ah_to_full: settings.capacity_ah ? Math.round((100 - charge) / 100 * settings.capacity_ah) : null,
             rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v};
@@ -155,11 +157,11 @@
     const round = (x, n) => x === null ? null : Number(x.toFixed(n));
     return {
       battery: battery(),
-      charging: {now: false, voltage_v: round(lastDrive.peak - 0.06, 2), peak_v: round(lastDrive.peak, 2), verdict: 'ok',
+      charging: {now: false, voltage_v: round(lastDrive.peak - 0.06, 2), peak_v: round(lastDrive.peak, 2), verdict: lastDrive.peak > profile().high ? 'high' : lastDrive.peak < profile().low ? 'low' : 'ok',
                  low_v: profile().low, high_v: profile().high, since_s: Math.floor((now - parkedSince) / 1000), ripple_v: 0.09, noise_v: 0.06},
       drain: {v_per_day: 0.011, hours: Number(restedHours.toFixed(1)), points: Math.floor(restedHours * 33),
               collecting: true, previous_v_per_day: 0.013,
-              days_to_warning: Number(((v - settings.low_warn_v) / 0.011).toFixed(1)), ma: drainMa(0.011), elevated: false},
+              days_to_warning: profile().flat ? null : Number(((v - settings.low_warn_v) / 0.011).toFixed(1)), ma: drainMa(0.011), elevated: false},
       drives: driveSummary(), parked: parked(),
       today: {min_v: round(t.min_v, 3), max_v: round(t.max_v, 3), avg_v: round(t.avg_v, 3),
               rested_min_v: round(t.rested_min_v, 3), readings: t.readings, starts: t.starts},
@@ -324,7 +326,13 @@
           if (form.has('low_warn_v')) settings.low_warn_v = n('low_warn_v');
           if (form.has('crank_v')) settings.crank_v = n('crank_v');
           if (form.has('deep_sleep')) settings.deep_sleep_enabled = form.get('deep_sleep') === '1';
-          if (form.has('battery_type') && profiles[form.get('battery_type')]) settings.battery_type = form.get('battery_type');
+          const type = form.get('battery_type');
+          if (profiles[type] && type !== settings.battery_type) {
+            const from = profile(), to = profiles[type];
+            if (!form.has('low_warn_v') && settings.low_warn_v === from.warn) settings.low_warn_v = to.warn;
+            if (!form.has('crank_v') && settings.crank_v === from.crank) settings.crank_v = to.crank;
+            settings.battery_type = type;
+          }
           if (form.has('capacity_ah')) settings.capacity_ah = n('capacity_ah');
         }
         return json(settings);

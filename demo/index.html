@@ -388,13 +388,13 @@ footer.container { padding-block: 0; }
 <h3 id="battery-title">Battery</h3>
 <form id="battery-form" class="form" novalidate>
 <label for="set-battery-type">Type<span class="field"><select id="set-battery-type" name="battery_type">
-<option value="agm">AGM</option><option value="efb">EFB</option><option value="flooded">Standard (flooded)</option>
+<option value="agm">AGM</option><option value="efb">EFB</option><option value="flooded">Standard (flooded)</option><option value="lifepo4">Lithium (LiFePO4)</option>
 </select></span></label>
-<label for="set-capacity">Capacity<span class="field"><input id="set-capacity" name="capacity_ah" type="number" min="20" max="250" step="1" inputmode="numeric" placeholder="unknown"><span>Ah</span></span></label>
+<label for="set-capacity">Capacity<span class="field"><input id="set-capacity" name="capacity_ah" type="number" min="2" max="250" step="1" inputmode="numeric" placeholder="unknown"><span>Ah</span></span></label>
 <button id="battery-save" class="btn btn--primary" type="submit">Save battery</button>
 </form>
 <p id="battery-message" class="message" role="status"></p>
-<p class="meta">Printed on the battery label, e.g. "AGM 105Ah". The type sets the charge table and the normal charging range; the capacity turns the parked drain into an estimate in mA.</p>
+<p class="meta">Printed on the battery label, e.g. "AGM 105Ah". A label in Wh: divide by 12.8 for lithium (51.2 Wh is 4 Ah). The type sets the charge table, the normal charging range and the default warning and crank levels; the capacity turns the parked drain into an estimate in mA.</p>
 </section>
 <section class="card" aria-labelledby="monitor-title">
 <h3 id="monitor-title">Monitoring</h3>
@@ -402,7 +402,7 @@ footer.container { padding-block: 0; }
 <label for="set-sleep">Sleep between checks<span class="field"><input id="set-sleep" name="sleep_min" type="number" min="1" max="60" step="1" inputmode="numeric" required><span>min</span></span></label>
 <label for="set-awake">Awake time per check<span class="field"><input id="set-awake" name="awake_s" type="number" min="20" max="600" step="1" inputmode="numeric" required><span>s</span></span></label>
 <label for="set-measure">Reading every<span class="field"><input id="set-measure" name="measure_s" type="number" min="5" max="60" step="1" inputmode="numeric" required><span>s</span></span></label>
-<label for="set-warn">Low-voltage warning<span class="field"><input id="set-warn" name="low_warn_v" type="number" min="11" max="12.6" step="0.05" inputmode="decimal" required><span>V</span></span></label>
+<label for="set-warn">Low-voltage warning<span class="field"><input id="set-warn" name="low_warn_v" type="number" min="11" max="13.2" step="0.05" inputmode="decimal" required><span>V</span></span></label>
 <label for="set-crank">Crank threshold<span class="field"><input id="set-crank" name="crank_v" type="number" min="8" max="12.5" step="0.1" inputmode="decimal" required><span>V</span></span></label>
 <label class="check" for="set-deep-sleep"><input id="set-deep-sleep" name="deep_sleep" type="checkbox"> Deep sleep between checks</label>
 <p id="deep-sleep-note" class="meta"></p>
@@ -640,9 +640,10 @@ footer.container { padding-block: 0; }
   const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true,
                     battery_type: 'agm', capacity_ah: 105};
   const profiles = {
-    agm: {label: 'AGM', low: 13.6, high: 15.5, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
-    efb: {label: 'EFB', low: 13.6, high: 15.3, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
-    flooded: {label: 'Standard (flooded)', low: 13.5, high: 15.2, rest: [11.89, 11.98, 12.06, 12.15, 12.24, 12.32, 12.40, 12.48, 12.55, 12.62, 12.68]}
+    agm: {label: 'AGM', low: 13.6, high: 15.5, warn: 12.0, crank: 11.5, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
+    efb: {label: 'EFB', low: 13.6, high: 15.3, warn: 12.0, crank: 11.5, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
+    flooded: {label: 'Standard (flooded)', low: 13.5, high: 15.2, warn: 12.0, crank: 11.5, rest: [11.89, 11.98, 12.06, 12.15, 12.24, 12.32, 12.40, 12.48, 12.55, 12.62, 12.68]},
+    lifepo4: {label: 'Lithium (LiFePO4)', low: 13.9, high: 14.8, warn: 12.8, crank: 12.0, flat: true, rest: [10.00, 12.00, 12.80, 12.90, 13.00, 13.05, 13.10, 13.20, 13.30, 13.40, 13.60]}
   };
   const profile = () => profiles[settings.battery_type];
   const soc = v => {
@@ -655,12 +656,13 @@ footer.container { padding-block: 0; }
   };
   const drainMa = vPerDay => {
     const t = profile().rest;
-    return settings.capacity_ah ? Math.round(vPerDay / (t[10] - t[0]) * settings.capacity_ah * 1000 / 24) : null;
+    return settings.capacity_ah && !profile().flat ? Math.round(vPerDay / (t[10] - t[0]) * settings.capacity_ah * 1000 / 24) : null;
   };
   function battery() {
     const v = restingVoltage(latestReadingTime());
     const charge = soc(v);
     return {type: settings.battery_type, type_label: profile().label, capacity_ah: settings.capacity_ah || null,
+            flat_v: profile().rest[1], full_v: profile().rest[10],
             state: 'rested', soc: charge,
             ah_to_full: settings.capacity_ah ? Math.round((100 - charge) / 100 * settings.capacity_ah) : null,
             rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v};
@@ -700,11 +702,11 @@ footer.container { padding-block: 0; }
     const round = (x, n) => x === null ? null : Number(x.toFixed(n));
     return {
       battery: battery(),
-      charging: {now: false, voltage_v: round(lastDrive.peak - 0.06, 2), peak_v: round(lastDrive.peak, 2), verdict: 'ok',
+      charging: {now: false, voltage_v: round(lastDrive.peak - 0.06, 2), peak_v: round(lastDrive.peak, 2), verdict: lastDrive.peak > profile().high ? 'high' : lastDrive.peak < profile().low ? 'low' : 'ok',
                  low_v: profile().low, high_v: profile().high, since_s: Math.floor((now - parkedSince) / 1000), ripple_v: 0.09, noise_v: 0.06},
       drain: {v_per_day: 0.011, hours: Number(restedHours.toFixed(1)), points: Math.floor(restedHours * 33),
               collecting: true, previous_v_per_day: 0.013,
-              days_to_warning: Number(((v - settings.low_warn_v) / 0.011).toFixed(1)), ma: drainMa(0.011), elevated: false},
+              days_to_warning: profile().flat ? null : Number(((v - settings.low_warn_v) / 0.011).toFixed(1)), ma: drainMa(0.011), elevated: false},
       drives: driveSummary(), parked: parked(),
       today: {min_v: round(t.min_v, 3), max_v: round(t.max_v, 3), avg_v: round(t.avg_v, 3),
               rested_min_v: round(t.rested_min_v, 3), readings: t.readings, starts: t.starts},
@@ -869,7 +871,13 @@ footer.container { padding-block: 0; }
           if (form.has('low_warn_v')) settings.low_warn_v = n('low_warn_v');
           if (form.has('crank_v')) settings.crank_v = n('crank_v');
           if (form.has('deep_sleep')) settings.deep_sleep_enabled = form.get('deep_sleep') === '1';
-          if (form.has('battery_type') && profiles[form.get('battery_type')]) settings.battery_type = form.get('battery_type');
+          const type = form.get('battery_type');
+          if (profiles[type] && type !== settings.battery_type) {
+            const from = profile(), to = profiles[type];
+            if (!form.has('low_warn_v') && settings.low_warn_v === from.warn) settings.low_warn_v = to.warn;
+            if (!form.has('crank_v') && settings.crank_v === from.crank) settings.crank_v = to.crank;
+            settings.battery_type = type;
+          }
           if (form.has('capacity_ah')) settings.capacity_ah = n('capacity_ah');
         }
         return json(settings);
@@ -958,7 +966,14 @@ const sleepNotes = {
 };
 let lastCsv = null;
 // Lead-acid guide values, drawn as dashed lines on both charts.
-const REFERENCES = [{v: 12.0, label: '12.0 V flat'}, {v: 12.6, label: '12.6 V full'}, {v: 14.4, label: '14.4 V charging'}];
+let REFERENCES = [{v: 12.0, label: '12.0 V flat'}, {v: 12.6, label: '12.6 V full'}, {v: 14.4, label: '14.4 V charging'}];
+const refText = () => REFERENCES.map(r => r.label).join(', ');
+function setReferences(b) {
+  if (!b || b.flat_v === undefined) return;
+  const volts = v => `${v.toFixed(2).replace(/0$/, '')} V`;
+  REFERENCES = [{v: b.flat_v, label: `${volts(b.flat_v)} flat`}, {v: b.full_v, label: `${volts(b.full_v)} full`}, {v: 14.4, label: '14.4 V charging'}];
+  if (live.hoverX === null) byId('live-readout').textContent = `Band: lowest to highest reading · line: average · dashed: ${refText()} · hover or touch to read a point`;
+}
 function showVolts(id, volts) {
   byId(id).firstElementChild.textContent = volts === null ? '--' : volts.toFixed(2);
 }
@@ -1022,6 +1037,7 @@ async function refreshStatus() {
     const status = JSON.parse(await request('/api/status'));
     if (!Object.hasOwn(phases, status.state)) throw new Error('Invalid status received');
     showCar(status);
+    setReferences(status.battery);
     byId('connection').textContent = 'Online';
     byId('connection').dataset.state = 'online';
     showVolts('voltage', status.voltage_v);
@@ -1477,7 +1493,7 @@ liveCanvas.addEventListener('pointermove', event => {
 });
 liveCanvas.addEventListener('pointerleave', () => {
   live.hoverX = null;
-  byId('live-readout').textContent = 'Band: lowest to highest reading · line: average · dashed: 12.0 V flat, 12.6 V full, 14.4 V charging · hover or touch to read a point';
+  byId('live-readout').textContent = `Band: lowest to highest reading · line: average · dashed: ${refText()} · hover or touch to read a point`;
   scheduleDraw();
 });
 window.addEventListener('resize', scheduleDraw);
@@ -1564,7 +1580,9 @@ function renderHealth() {
       : b.state === 'settling' ? `Surface charge is settling; a reliable reading in ${duration(b.rest_remaining_s)}.`
       : 'Waiting for a reading');
   }
-  byId('soc-meta').textContent = `Guide values for ${b.type === 'flooded' ? 'a standard flooded' : `an ${b.type_label}`} battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''} at about 25 °C. Cold weather reads a little lower.`;
+  byId('soc-meta').textContent = b.type === 'lifepo4'
+    ? `Rough guide for a lithium (LiFePO4) battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''}: its voltage hardly changes between about 20 and 90% charge, so trust the low end most.`
+    : `Guide values for ${b.type === 'flooded' ? 'a standard flooded' : `an ${b.type_label}`} battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''} at about 25 °C. Cold weather reads a little lower.`;
   // drain
   const d = h.drain;
   if (d.v_per_day !== null) {
@@ -1574,7 +1592,8 @@ function renderHealth() {
     if (d.elevated) notes.push('Faster than the previous parked period. Something may be left on, or a module is not sleeping.');
     if (d.ma !== null && d.ma !== undefined) {
       notes.push(`Roughly ${d.ma} mA drawn while parked${d.ma > 100 ? ', more than the 20 to 50 mA of a car whose modules have gone to sleep' : ''}.`);
-    } else if (!b.capacity_ah) notes.push('Set the battery capacity in Settings to see this in mA.');
+    } else if (b.type === 'lifepo4') notes.push('Lithium voltage hardly falls until the battery is nearly empty, so this is not turned into mA or days left; watch for a sudden drop instead.');
+    else if (!b.capacity_ah) notes.push('Set the battery capacity in Settings to see this in mA.');
     if (d.days_to_warning !== null) notes.push(`About ${Math.round(d.days_to_warning)} days until the ${b.low_warn_v.toFixed(2)} V warning level at this rate.`);
     else if (mv <= 2) notes.push('No measurable drain.');
     notes.push(`Fitted over ${d.hours} h of rested readings.`);
@@ -1835,7 +1854,7 @@ function drawDaily() {
     ctx.fillText(d.date === 'today' ? 'today' : d.date.slice(5), f.pad.l + slot * (i + 0.5), f.pad.t + f.ph + 8);
   });
   const full = healthData.daily.length;
-  byId('daily-caption').textContent = `${full} full ${full === 1 ? 'day' : 'days'}${t && t.readings ? ' plus today' : ''} · band: lowest to highest · line: daily average · dashed: 12.0 V flat, 12.6 V full, 14.4 V charging`;
+  byId('daily-caption').textContent = `${full} full ${full === 1 ? 'day' : 'days'}${t && t.readings ? ' plus today' : ''} · band: lowest to highest · line: daily average · dashed: ${refText()}`;
 }
 window.addEventListener('resize', () => { if (view === 'health') { drawStarts(); drawDaily(); drawParked(); } });
 
@@ -2135,14 +2154,17 @@ byId('battery-form').addEventListener('submit', event => {
   event.preventDefault();
   const form = event.target;
   const ah = form.capacity_ah.value.trim();
-  if (ah && !(Number(ah) >= 20 && Number(ah) <= 250)) {
+  if (ah && !(Number(ah) >= 2 && Number(ah) <= 250)) {
     byId('battery-message').className = 'message error';
-    byId('battery-message').textContent = 'Capacity must be 20 to 250 Ah, or empty if unknown.';
+    byId('battery-message').textContent = 'Capacity must be 2 to 250 Ah, or empty if unknown.';
     return;
   }
   postForm(byId('battery-save'), byId('battery-message'), '/api/settings',
     {battery_type: form.battery_type.value, capacity_ah: ah || '0'},
-    cfg => `Saved: ${form.battery_type.selectedOptions[0].text}${cfg.capacity_ah ? `, ${cfg.capacity_ah} Ah` : ''}.`);
+    cfg => {
+      loadSettings();  // the warning and crank levels follow the type
+      return `Saved: ${form.battery_type.selectedOptions[0].text}${cfg.capacity_ah ? `, ${cfg.capacity_ah} Ah` : ''}. Warning ${cfg.low_warn_v.toFixed(2)} V, crank threshold ${cfg.crank_v.toFixed(1)} V.`;
+    });
 });
 byId('cal-form').addEventListener('submit', event => {
   event.preventDefault();

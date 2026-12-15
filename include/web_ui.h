@@ -390,13 +390,13 @@ footer.container { padding-block: 0; }
 <h3 id="battery-title">Battery</h3>
 <form id="battery-form" class="form" novalidate>
 <label for="set-battery-type">Type<span class="field"><select id="set-battery-type" name="battery_type">
-<option value="agm">AGM</option><option value="efb">EFB</option><option value="flooded">Standard (flooded)</option>
+<option value="agm">AGM</option><option value="efb">EFB</option><option value="flooded">Standard (flooded)</option><option value="lifepo4">Lithium (LiFePO4)</option>
 </select></span></label>
-<label for="set-capacity">Capacity<span class="field"><input id="set-capacity" name="capacity_ah" type="number" min="20" max="250" step="1" inputmode="numeric" placeholder="unknown"><span>Ah</span></span></label>
+<label for="set-capacity">Capacity<span class="field"><input id="set-capacity" name="capacity_ah" type="number" min="2" max="250" step="1" inputmode="numeric" placeholder="unknown"><span>Ah</span></span></label>
 <button id="battery-save" class="btn btn--primary" type="submit">Save battery</button>
 </form>
 <p id="battery-message" class="message" role="status"></p>
-<p class="meta">Printed on the battery label, e.g. "AGM 105Ah". The type sets the charge table and the normal charging range; the capacity turns the parked drain into an estimate in mA.</p>
+<p class="meta">Printed on the battery label, e.g. "AGM 105Ah". A label in Wh: divide by 12.8 for lithium (51.2 Wh is 4 Ah). The type sets the charge table, the normal charging range and the default warning and crank levels; the capacity turns the parked drain into an estimate in mA.</p>
 </section>
 <section class="card" aria-labelledby="monitor-title">
 <h3 id="monitor-title">Monitoring</h3>
@@ -404,7 +404,7 @@ footer.container { padding-block: 0; }
 <label for="set-sleep">Sleep between checks<span class="field"><input id="set-sleep" name="sleep_min" type="number" min="1" max="60" step="1" inputmode="numeric" required><span>min</span></span></label>
 <label for="set-awake">Awake time per check<span class="field"><input id="set-awake" name="awake_s" type="number" min="20" max="600" step="1" inputmode="numeric" required><span>s</span></span></label>
 <label for="set-measure">Reading every<span class="field"><input id="set-measure" name="measure_s" type="number" min="5" max="60" step="1" inputmode="numeric" required><span>s</span></span></label>
-<label for="set-warn">Low-voltage warning<span class="field"><input id="set-warn" name="low_warn_v" type="number" min="11" max="12.6" step="0.05" inputmode="decimal" required><span>V</span></span></label>
+<label for="set-warn">Low-voltage warning<span class="field"><input id="set-warn" name="low_warn_v" type="number" min="11" max="13.2" step="0.05" inputmode="decimal" required><span>V</span></span></label>
 <label for="set-crank">Crank threshold<span class="field"><input id="set-crank" name="crank_v" type="number" min="8" max="12.5" step="0.1" inputmode="decimal" required><span>V</span></span></label>
 <label class="check" for="set-deep-sleep"><input id="set-deep-sleep" name="deep_sleep" type="checkbox"> Deep sleep between checks</label>
 <p id="deep-sleep-note" class="meta"></p>
@@ -563,7 +563,14 @@ const sleepNotes = {
 };
 let lastCsv = null;
 // Lead-acid guide values, drawn as dashed lines on both charts.
-const REFERENCES = [{v: 12.0, label: '12.0 V flat'}, {v: 12.6, label: '12.6 V full'}, {v: 14.4, label: '14.4 V charging'}];
+let REFERENCES = [{v: 12.0, label: '12.0 V flat'}, {v: 12.6, label: '12.6 V full'}, {v: 14.4, label: '14.4 V charging'}];
+const refText = () => REFERENCES.map(r => r.label).join(', ');
+function setReferences(b) {
+  if (!b || b.flat_v === undefined) return;
+  const volts = v => `${v.toFixed(2).replace(/0$/, '')} V`;
+  REFERENCES = [{v: b.flat_v, label: `${volts(b.flat_v)} flat`}, {v: b.full_v, label: `${volts(b.full_v)} full`}, {v: 14.4, label: '14.4 V charging'}];
+  if (live.hoverX === null) byId('live-readout').textContent = `Band: lowest to highest reading · line: average · dashed: ${refText()} · hover or touch to read a point`;
+}
 function showVolts(id, volts) {
   byId(id).firstElementChild.textContent = volts === null ? '--' : volts.toFixed(2);
 }
@@ -627,6 +634,7 @@ async function refreshStatus() {
     const status = JSON.parse(await request('/api/status'));
     if (!Object.hasOwn(phases, status.state)) throw new Error('Invalid status received');
     showCar(status);
+    setReferences(status.battery);
     byId('connection').textContent = 'Online';
     byId('connection').dataset.state = 'online';
     showVolts('voltage', status.voltage_v);
@@ -1082,7 +1090,7 @@ liveCanvas.addEventListener('pointermove', event => {
 });
 liveCanvas.addEventListener('pointerleave', () => {
   live.hoverX = null;
-  byId('live-readout').textContent = 'Band: lowest to highest reading · line: average · dashed: 12.0 V flat, 12.6 V full, 14.4 V charging · hover or touch to read a point';
+  byId('live-readout').textContent = `Band: lowest to highest reading · line: average · dashed: ${refText()} · hover or touch to read a point`;
   scheduleDraw();
 });
 window.addEventListener('resize', scheduleDraw);
@@ -1169,7 +1177,9 @@ function renderHealth() {
       : b.state === 'settling' ? `Surface charge is settling; a reliable reading in ${duration(b.rest_remaining_s)}.`
       : 'Waiting for a reading');
   }
-  byId('soc-meta').textContent = `Guide values for ${b.type === 'flooded' ? 'a standard flooded' : `an ${b.type_label}`} battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''} at about 25 °C. Cold weather reads a little lower.`;
+  byId('soc-meta').textContent = b.type === 'lifepo4'
+    ? `Rough guide for a lithium (LiFePO4) battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''}: its voltage hardly changes between about 20 and 90% charge, so trust the low end most.`
+    : `Guide values for ${b.type === 'flooded' ? 'a standard flooded' : `an ${b.type_label}`} battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''} at about 25 °C. Cold weather reads a little lower.`;
   // drain
   const d = h.drain;
   if (d.v_per_day !== null) {
@@ -1179,7 +1189,8 @@ function renderHealth() {
     if (d.elevated) notes.push('Faster than the previous parked period. Something may be left on, or a module is not sleeping.');
     if (d.ma !== null && d.ma !== undefined) {
       notes.push(`Roughly ${d.ma} mA drawn while parked${d.ma > 100 ? ', more than the 20 to 50 mA of a car whose modules have gone to sleep' : ''}.`);
-    } else if (!b.capacity_ah) notes.push('Set the battery capacity in Settings to see this in mA.');
+    } else if (b.type === 'lifepo4') notes.push('Lithium voltage hardly falls until the battery is nearly empty, so this is not turned into mA or days left; watch for a sudden drop instead.');
+    else if (!b.capacity_ah) notes.push('Set the battery capacity in Settings to see this in mA.');
     if (d.days_to_warning !== null) notes.push(`About ${Math.round(d.days_to_warning)} days until the ${b.low_warn_v.toFixed(2)} V warning level at this rate.`);
     else if (mv <= 2) notes.push('No measurable drain.');
     notes.push(`Fitted over ${d.hours} h of rested readings.`);
@@ -1440,7 +1451,7 @@ function drawDaily() {
     ctx.fillText(d.date === 'today' ? 'today' : d.date.slice(5), f.pad.l + slot * (i + 0.5), f.pad.t + f.ph + 8);
   });
   const full = healthData.daily.length;
-  byId('daily-caption').textContent = `${full} full ${full === 1 ? 'day' : 'days'}${t && t.readings ? ' plus today' : ''} · band: lowest to highest · line: daily average · dashed: 12.0 V flat, 12.6 V full, 14.4 V charging`;
+  byId('daily-caption').textContent = `${full} full ${full === 1 ? 'day' : 'days'}${t && t.readings ? ' plus today' : ''} · band: lowest to highest · line: daily average · dashed: ${refText()}`;
 }
 window.addEventListener('resize', () => { if (view === 'health') { drawStarts(); drawDaily(); drawParked(); } });
 
@@ -1740,14 +1751,17 @@ byId('battery-form').addEventListener('submit', event => {
   event.preventDefault();
   const form = event.target;
   const ah = form.capacity_ah.value.trim();
-  if (ah && !(Number(ah) >= 20 && Number(ah) <= 250)) {
+  if (ah && !(Number(ah) >= 2 && Number(ah) <= 250)) {
     byId('battery-message').className = 'message error';
-    byId('battery-message').textContent = 'Capacity must be 20 to 250 Ah, or empty if unknown.';
+    byId('battery-message').textContent = 'Capacity must be 2 to 250 Ah, or empty if unknown.';
     return;
   }
   postForm(byId('battery-save'), byId('battery-message'), '/api/settings',
     {battery_type: form.battery_type.value, capacity_ah: ah || '0'},
-    cfg => `Saved: ${form.battery_type.selectedOptions[0].text}${cfg.capacity_ah ? `, ${cfg.capacity_ah} Ah` : ''}.`);
+    cfg => {
+      loadSettings();  // the warning and crank levels follow the type
+      return `Saved: ${form.battery_type.selectedOptions[0].text}${cfg.capacity_ah ? `, ${cfg.capacity_ah} Ah` : ''}. Warning ${cfg.low_warn_v.toFixed(2)} V, crank threshold ${cfg.crank_v.toFixed(1)} V.`;
+    });
 });
 byId('cal-form').addEventListener('submit', event => {
   event.preventDefault();

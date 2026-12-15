@@ -97,29 +97,39 @@ constexpr uint32_t LIVE_TIMEOUT_MS = 5000;              // live ends 5 s after t
 constexpr uint32_t CLOCK_CHECKPOINT_INTERVAL_MS = 60000;
 constexpr time_t MIN_TIMESTAMP = 1704067200; // 2024-01-01 UTC
 // Battery health.
-constexpr float CHARGING_VOLTAGE = 13.2f;      // at or above: engine running or charger on
 // Battery types, a setting (NVS keys "btype" and "bah"). Each has its resting voltage at
-// 0, 10 ... 100% charge (about 25 °C) and the drive-peak range of a healthy charging system.
+// 0, 10 ... 100% charge (about 25 °C), the voltage that means the engine or a charger is on,
+// the drive-peak range of a healthy charging system and default warning and crank levels.
 // Smart energy management raises the voltage in the cold (an Audi SQ7 with AGM logged about
 // 15.1 V in December) and can drop it to about 13 V once the battery is full, so the verdict
 // uses the highest reading of each drive.
+// Lithium (LiFePO4, 4 cells) rests at 13.0-13.4 V for most of its charge, so its state of charge
+// is rough, charging is only recognised from 13.7 V, and drain is not turned into mA or days.
 struct BatteryProfile {
   const char *key;
   const char *label;
   float restV[11];
+  float chargingV;   // at or above: engine running or charger on
   float chargeLow;   // drive peak below this: undercharging
   float chargeHigh;  // drive peak above this: overcharging
+  uint16_t warnMv;   // default low-voltage warning
+  uint16_t crankMv;  // default crank threshold
+  bool flat;         // voltage hardly moves with charge: no mA or days estimates
 };
 constexpr BatteryProfile BATTERY_PROFILES[] = {
     {"agm", "AGM", {11.80f, 11.95f, 12.05f, 12.15f, 12.25f, 12.35f, 12.45f, 12.55f, 12.65f, 12.75f, 12.85f},
-     13.6f, 15.5f},
+     13.2f, 13.6f, 15.5f, 12000, 11500, false},
     {"efb", "EFB", {11.90f, 12.00f, 12.10f, 12.18f, 12.26f, 12.34f, 12.42f, 12.50f, 12.58f, 12.65f, 12.72f},
-     13.6f, 15.3f},
+     13.2f, 13.6f, 15.3f, 12000, 11500, false},
     {"flooded", "Standard (flooded)",
-     {11.89f, 11.98f, 12.06f, 12.15f, 12.24f, 12.32f, 12.40f, 12.48f, 12.55f, 12.62f, 12.68f}, 13.5f, 15.2f},
+     {11.89f, 11.98f, 12.06f, 12.15f, 12.24f, 12.32f, 12.40f, 12.48f, 12.55f, 12.62f, 12.68f},
+     13.2f, 13.5f, 15.2f, 12000, 11500, false},
+    {"lifepo4", "Lithium (LiFePO4)",
+     {10.00f, 12.00f, 12.80f, 12.90f, 13.00f, 13.05f, 13.10f, 13.20f, 13.30f, 13.40f, 13.60f},
+     13.7f, 13.9f, 14.8f, 12800, 12000, true},
 };
 constexpr uint8_t BATTERY_PROFILE_COUNT = sizeof(BATTERY_PROFILES) / sizeof(BATTERY_PROFILES[0]);
-constexpr uint16_t CAPACITY_MIN_AH = 20;
+constexpr uint16_t CAPACITY_MIN_AH = 2;
 constexpr uint16_t CAPACITY_MAX_AH = 250;
 uint8_t batteryType = 0;     // index into BATTERY_PROFILES; AGM by default
 uint16_t batteryAh = 0;      // 0 = not set
@@ -173,7 +183,7 @@ struct Range {
 constexpr Range SLEEP_RANGE = {60, 3600};
 constexpr Range AWAKE_RANGE = {20, 600};
 constexpr Range MEASURE_RANGE = {5, 60};
-constexpr Range LOW_WARN_RANGE = {11000, 12600};
+constexpr Range LOW_WARN_RANGE = {11000, 13200};
 constexpr Range CRANK_RANGE = {8000, 12500};
 constexpr Range CALIBRATION_RANGE = {800000, 1200000};
 Config config = DEFAULT_CONFIG;
@@ -1095,7 +1105,7 @@ float stateOfCharge(float voltage) {
 // slope of the battery type turns volts into Ah. NAN without a capacity or a drain rate.
 float drainMilliamps(float voltsPerDay) {
   const float *table = batteryProfile().restV;
-  if (batteryAh == 0 || std::isnan(voltsPerDay)) {
+  if (batteryAh == 0 || std::isnan(voltsPerDay) || batteryProfile().flat) {
     return NAN;
   }
   const float fractionPerDay = std::max(0.0f, voltsPerDay) / (table[10] - table[0]);
@@ -1210,7 +1220,7 @@ void updateTrips(time_t now, float voltage, bool charging);
 void updateHealth(float voltage) {
   const time_t now = time(nullptr);
   rollDay(now);
-  const bool charging = voltage >= CHARGING_VOLTAGE;
+  const bool charging = voltage >= batteryProfile().chargingV;
   const uint32_t ripple = ripplePpMv.load();
   if (charging) {
     if (!health.charging) {
@@ -1282,7 +1292,7 @@ const char *batteryState(time_t now) {
   if (!voltageChecked || !voltagePresent) {
     return "unknown";
   }
-  if (lastVoltage >= CHARGING_VOLTAGE) {
+  if (lastVoltage >= batteryProfile().chargingV) {
     return "charging";
   }
   if (clockReady() && health.lastChargeEpoch != 0 && now - health.lastChargeEpoch < REST_SECONDS) {
@@ -1314,6 +1324,10 @@ void appendBatteryJson(String &body) {
   body += profile.label;
   body += "\",\"capacity_ah\":";
   body += batteryAh ? String(batteryAh) : String("null");
+  body += ",\"flat_v\":";
+  body += String(profile.restV[1], 2);
+  body += ",\"full_v\":";
+  body += String(profile.restV[10], 2);
   body += ",\"state\":\"";
   body += state;
   body += "\",\"soc\":";
@@ -1323,7 +1337,7 @@ void appendBatteryJson(String &body) {
   body += ",\"rest_remaining_s\":";
   body += restRemaining;
   body += ",\"low_warning\":";
-  body += voltageChecked && voltagePresent && lastVoltage < CHARGING_VOLTAGE &&
+  body += voltageChecked && voltagePresent && lastVoltage < batteryProfile().chargingV &&
                   lastVoltage * 1000 < config.lowWarnMv
               ? "true" : "false";
   body += ",\"low_warn_v\":";
@@ -2718,7 +2732,7 @@ void handleWebHealth() {
   body = "{";
   appendBatteryJson(body);
   // charging system: now, or from the last drive
-  const bool chargingNow = voltageChecked && lastVoltage >= CHARGING_VOLTAGE;
+  const bool chargingNow = voltageChecked && lastVoltage >= batteryProfile().chargingV;
   const float chargeV = chargingNow ? lastVoltage : health.chargeVoltage;
   const float peakV = health.chargeVoltage;
   const char *verdict = std::isnan(peakV) ? nullptr :
@@ -2755,7 +2769,7 @@ void handleWebHealth() {
   body += jsonNumber(health.previousDrain, 3);
   float days = NAN;
   const float warn = config.lowWarnMv / 1000.0f;
-  if (!std::isnan(drain) && drain > 0.002f && voltageChecked && lastVoltage > warn) {
+  if (!std::isnan(drain) && drain > 0.002f && voltageChecked && lastVoltage > warn && !batteryProfile().flat) {
     days = (lastVoltage - warn) / drain;
   }
   body += ",\"days_to_warning\":";
@@ -2996,11 +3010,6 @@ void handleWebSettingsPost() {
   field("measure_s", 1, next.measureSeconds);
   field("low_warn_v", 1000, next.lowWarnMv);
   field("crank_v", 1000, next.crankMv);
-  if (!ok || !configValid(next)) {
-    sendWebError(400, "Out of range. Sleep 60-3600 s, awake 20-600 s, readings every 5-60 s and "
-                      "shorter than awake, warning 11.0-12.6 V, crank threshold 8.0-12.5 V.");
-    return;
-  }
   uint8_t nextType = batteryType;
   if (webServer.hasArg("battery_type")) {
     const String key = webServer.arg("battery_type");
@@ -3015,10 +3024,24 @@ void handleWebSettingsPost() {
       return;
     }
   }
+  // A new battery type brings its own warning and crank levels, unless they were changed by hand.
+  const BatteryProfile &from = batteryProfile();
+  const BatteryProfile &to = BATTERY_PROFILES[nextType];
+  if (!webServer.hasArg("low_warn_v") && next.lowWarnMv == from.warnMv) {
+    next.lowWarnMv = to.warnMv;
+  }
+  if (!webServer.hasArg("crank_v") && next.crankMv == from.crankMv) {
+    next.crankMv = to.crankMv;
+  }
+  if (!ok || !configValid(next)) {
+    sendWebError(400, "Out of range. Sleep 60-3600 s, awake 20-600 s, readings every 5-60 s and "
+                      "shorter than awake, warning 11.0-13.2 V, crank threshold 8.0-12.5 V.");
+    return;
+  }
   uint16_t nextAh = batteryAh;
   field("capacity_ah", 1, nextAh);
   if (!ok || !capacityValid(nextAh)) {
-    sendWebError(400, "Capacity must be 20-250 Ah, or empty if unknown.");
+    sendWebError(400, "Capacity must be 2-250 Ah, or empty if unknown.");
     return;
   }
   const bool sleepGiven = webServer.hasArg("deep_sleep");
