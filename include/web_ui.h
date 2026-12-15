@@ -451,6 +451,18 @@ footer.container { padding-block: 0; }
 <p id="charge-note">Loading</p>
 <p id="ripple-note" class="meta"></p>
 </section>
+<section class="card" aria-labelledby="soh-title">
+<h3 id="soh-title">State of health</h3>
+<dl class="card__figure"><dt>Compared with this battery when new</dt><dd id="soh-value" class="figure-lg">--</dd></dl>
+<p id="soh-verdict">Loading</p>
+<p id="soh-early" class="meta"></p>
+<p id="soh-rest"></p>
+<p id="soh-crank"></p>
+<div class="log-scroll" id="soh-history-wrap" hidden>
+<table class="table-num"><thead><tr><th scope="col">Month</th><th scope="col">Rest after charge</th><th scope="col">Parked drain</th></tr></thead><tbody id="soh-history"></tbody></table>
+</div>
+<p class="meta">Two signs of ageing, each 100% when new and 0% at the end of its life: the resting voltage 2 h after a drive of 20 min or more (end: 70% charge), and the depth of crank dips (end: 40% deeper than the first 20 starts). Health is the weaker of the two; the forecast follows its monthly trend, compared with the same month a year earlier once there is one.</p>
+</section>
 <section class="card" aria-labelledby="crank-title">
 <h3 id="crank-title">Cranking health</h3>
 <dl class="card__figure"><dt>Recent starts against this battery's own</dt><dd id="crank-value" class="figure-lg">--</dd></dl>
@@ -1410,12 +1422,45 @@ function renderStartsTable() {
   }
   byId('starts').replaceChildren(fragment);
 }
+const SOH_VERDICTS = {
+  soon: ['Likely needs replacing within about 6 months.', 'bad'],
+  year: ['Likely needs replacing within about a year.', 'caution'],
+  ok: ['No replacement expected within a year.', 'good'],
+  collecting: ['Collecting: a forecast needs 3 months with at least 3 captured starts or 3 full-charge rests each.', '']
+};
+function renderSoh(h) {
+  if (!h) return;
+  const monthName = ym => new Intl.DateTimeFormat('en-GB', {month: 'short', year: 'numeric'}).format(new Date(`${ym}-15`));
+  setText('soh-value', h.score === null ? '--' : `${h.score}%`, h.score === null ? '' : h.score >= 60 ? 'good' : h.score >= 30 ? 'caution' : 'bad');
+  const [text, tone] = SOH_VERDICTS[h.verdict];
+  setText('soh-verdict', text, tone);
+  byId('soh-early').textContent = h.early && h.verdict !== 'collecting'
+    ? 'Based on less than a year of data: winter deepens dips and lowers resting voltage, so this may look worse than it is until a year has passed.' : '';
+  const r = h.rest, c = h.crank;
+  setText('soh-rest', r.soh === null ? 'Rest after a full charge: no full-charge rests recorded yet.'
+    : `Rest after a full charge: ${r.current.toFixed(2)} V (new ${r.baseline.toFixed(2)} V, end ${r.end.toFixed(2)} V) · ${r.soh}%`, r.soh !== null && r.soh < 30 ? 'bad' : '');
+  setText('soh-crank', c.soh === null ? 'Crank dips: waiting for months with 3 or more captured starts.'
+    : `Crank dips: ${c.current.toFixed(2)} V deep (new ${c.baseline.toFixed(2)} V, end ${c.end.toFixed(2)} V) · ${c.soh}%`, c.soh !== null && c.soh < 30 ? 'bad' : '');
+  const body = document.createDocumentFragment();
+  for (const m of h.history.slice().reverse()) {
+    const tr = document.createElement('tr');
+    for (const t of [monthName(m.month), m.rest_v === null ? '--' : `${m.rest_v.toFixed(2)} V (${m.rests})`, m.drain_mv === null ? '--' : `${m.drain_mv} mV/day`]) {
+      const td = document.createElement('td');
+      td.textContent = t;
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+  byId('soh-history').replaceChildren(body);
+  byId('soh-history-wrap').hidden = !h.history.length;
+}
 async function refreshHealth() {
   try {
     healthData.health = JSON.parse(await request('/api/health'));
     byId('health-error').textContent = '';
     renderHealth();
     renderCrank(healthData.health.crank);
+    renderSoh(healthData.health.soh);
     renderStartsTable();
   } catch (error) {
     byId('health-error').textContent = `Unable to load battery health: ${error.message}`;

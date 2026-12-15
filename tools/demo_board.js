@@ -167,7 +167,7 @@
       drives: driveSummary(), parked: parked(),
       today: {min_v: round(t.min_v, 3), max_v: round(t.max_v, 3), avg_v: round(t.avg_v, 3),
               rested_min_v: round(t.rested_min_v, 3), readings: t.readings, starts: t.starts},
-      crank: crankStats(), crank_v: settings.crank_v
+      crank: crankStats(), soh: sohStats(), crank_v: settings.crank_v
     };
   }
 
@@ -208,6 +208,25 @@
     k.months = [...byMonth.entries()].sort().map(([month, m]) => m.drop === undefined ? {month, ...m}
       : {month, starts: m.starts, avg_drop_v: m.drop / m.starts, min_v: m.min_v, avg_score: Math.round(m.total / m.starts)});
     return k;
+  }
+
+  // State of health: a healthy battery about 3.5 years old, a year and more of monthly history.
+  function sohStats() {
+    const history = [];
+    for (let back = 13; back >= 0; back--) {
+      const d = new Date(Date.now() - back * 30.4 * DAY);
+      const r = rng(back * 104729 + 7);
+      const winter = [11, 0, 1].includes(d.getMonth()) ? 1 : 0;
+      history.push({month: dateLocal(d.getTime()).slice(0, 7), rests: Math.round(between(r, 6, 14)),
+        rest_v: Number((between(r, 12.74, 12.78) - winter * 0.03).toFixed(2)), drains: Math.round(between(r, 4, 9)),
+        drain_mv: Math.round(between(r, 9, 13) + winter * 2)});
+    }
+    const end = profile().rest[7], restNow = history[history.length - 1].rest_v;
+    const restSoh = Math.round(Math.max(0, Math.min(100, (restNow - end) / (12.80 - end) * 100)));
+    return {score: Math.min(restSoh, 92), months: null, early: false, verdict: 'ok',
+      rest: {soh: restSoh, baseline: 12.80, current: restNow, end, per_month: 0.002, months: null, year_on_year: true},
+      crank: {soh: 92, baseline: 2.45, current: 2.53, end: 3.43, per_month: 0.004, months: null, year_on_year: true},
+      history};
   }
 
   function startsCsv(limit) {

@@ -11,6 +11,7 @@ ESP32-C3 firmware that watches a 12 V car battery and shows the results on a pho
 - **State of charge.** Estimated from the resting voltage, using the table for the chosen battery type. The battery counts as rested 2 h after the last charge.
 - **Engine start capture.** A background task samples the ADC as fast as it can. It records the voltage before each crank, the lowest voltage during it, how long it stayed below the threshold and the voltage afterwards (`starts.csv`). A start that happens while the board sleeps is logged as *inferred* when charging is detected.
 - **Cranking health.** Each captured start is scored 0 to 100 against this battery's own first 20 captured starts: how much deeper and longer the dip was, and how far short of the starting voltage it was 6 s later (unless charging had begun). A dip below the weak-crank level caps the score at 35. The verdict is the median of the last 5 scores: Good (70+), Weak (40-69) or Replace soon. Monthly averages of dip depth, lowest voltage and score show whether the battery is ageing. Set the date the battery was fitted in **Settings → Battery** (or press **New battery fitted today**): only starts since then count, and changing the date rebuilds the history from `starts.csv`. The date also gives the battery's age next to the typical life for its type (AGM 5-7 years, EFB 4-6, flooded 3-5, LiFePO4 8-10), with a warning when an old battery cranks weakly. Home Assistant gets **Cranking score**, **Cranking health**, **Battery fitted** and **Battery age** sensors.
+- **State of health and replacement forecast.** Each month since the battery was fitted the board records the resting voltage 2 h after a drive of 20 min or more, and each parked period's drain. Two signs of ageing are scored from 100% (as new) to 0% (end of life): the resting voltage after a full charge (end: the voltage of 70% charge for the battery type) and the crank dip depth (end: 40% deeper than the first 20 starts). Health is the weaker of the two, and the forecast extends its monthly trend to 0%: "within about 6 months", "within about a year" or "not within a year". Once a month has a year-old counterpart, the trend compares the two, so winter doesn't count as ageing; before that the forecast is marked early and can't on its own say "within 6 months". Needs 3 months with 3 or more starts or full-charge rests. Home Assistant gets **State of health**, **Replacement forecast** and a **Replacement due** alert.
 - **Drain while parked.** A least-squares fit over rested readings gives millivolts lost per day, the days left until the warning level and, with the capacity set, a rough current in mA (a car whose modules have gone to sleep usually draws 20 to 50 mA). It needs at least 6 h and 12 readings.
 - **Drives.** Each charging period is logged as a drive (`trips.csv`): start, duration, highest and average charging voltage, and the resting voltage before it. The board stays awake while the engine runs (up to 3 h), so durations are accurate. A weekly summary warns when most drives are under 10 min and none reach 30 min, which usually means the battery is not getting recharged.
 - **After parking.** Hourly average voltage for 48 h after each drive. It shows when the voltage levelled off and how fast it fell 3 to 8 h after parking. Faster than 8 mV/h suggests something kept the car awake. Cold nights also lower the voltage, so treat a single warning as a hint.
@@ -129,7 +130,7 @@ Set the hotspot and MQTT server in **Settings → Connections** (or, before the 
 
 ### Phone notifications
 
-Each board publishes four alert sensors, such as `binary_sensor.audi_sq7_battery_alert_low_voltage`, plus `alert_weak_crank`, `alert_parked_drain` and `alert_charging`. A sensor stays on while its cause lasts, and its `detail` attribute holds the reason, for example "Low voltage: 11.85 V". An automation that notifies when one turns on therefore sends one message per problem, not one per reading:
+Each board publishes five alert sensors, such as `binary_sensor.audi_sq7_battery_alert_low_voltage`, plus `alert_weak_crank`, `alert_parked_drain`, `alert_charging` and `alert_replace`. A sensor stays on while its cause lasts, and its `detail` attribute holds the reason, for example "Low voltage: 11.85 V". An automation that notifies when one turns on therefore sends one message per problem, not one per reading:
 
 ```yaml
 alias: Car battery alerts
@@ -141,6 +142,7 @@ triggers:
       - binary_sensor.audi_sq7_battery_alert_weak_crank
       - binary_sensor.audi_sq7_battery_alert_parked_drain
       - binary_sensor.audi_sq7_battery_alert_charging
+      - binary_sensor.audi_sq7_battery_alert_replace
     to: "on"
 actions:
   - action: notify.mobile_app_your_phone
@@ -149,7 +151,7 @@ actions:
       message: "{{ trigger.to_state.attributes.detail }}"
 ```
 
-Add each board's four sensors to the list, and use your phone's `notify.mobile_app_…` action. The **Alerts** sensor sums up all active alerts in one text, for a dashboard.
+Add each board's five sensors to the list, and use your phone's `notify.mobile_app_…` action. The **Alerts** sensor sums up all active alerts in one text, for a dashboard.
 
 State is retained on `car_battery/<id>/state`, so Home Assistant keeps the last values while the board sleeps. The **Awake** entity shows when it is online, which is about 1 minute in every 11 with the default settings. If the hotspot is missing, the board tries for 20 s and then again every 2 minutes.
 

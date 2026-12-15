@@ -1518,6 +1518,237 @@ void serviceCrankEvents() {
 
 void updateTrips(time_t now, float voltage, bool charging);
 
+// ---- state of health and replacement forecast (NVS key "bhist") ----
+// Monthly history since the battery was fitted: the resting voltage 2 h after a drive long enough to
+// charge it fully (it falls as the battery loses capacity) and each parked period's drain (it rises
+// with self-discharge). With the crank dips this gives a state of health from 0 to 100% and a
+// forecast of when it reaches 0, comparing with the same month a year earlier once there is one,
+// since cold alone lowers both.
+constexpr uint8_t HIST_MONTHS = 24;
+constexpr uint32_t HIST_MAGIC = 0xB4157001;
+constexpr time_t FULL_CHARGE_S = 20 * 60;  // a drive this long counts as a full charge
+struct HistMonth {
+  uint16_t ym;  // year * 12 + month (0-11); 0 = unused
+  uint16_t rests;
+  uint16_t drains;
+  float sumRestV;
+  float sumDrain;  // V/day
+};
+struct History {
+  uint32_t magic;
+  HistMonth months[HIST_MONTHS];  // oldest first
+};
+History hist{};
+RTC_DATA_ATTR int64_t chargeStartEpoch = 0;
+RTC_DATA_ATTR bool restPending = false;  // waiting to record the rest voltage after a full charge
+
+uint16_t monthOf(time_t when) {
+  struct tm local{};
+  return localtime_r(&when, &local) ? static_cast<uint16_t>((local.tm_year + 1900) * 12 + local.tm_mon) : 0;
+}
+
+uint16_t fittedMonth() {
+  return batteryFitted ? static_cast<uint16_t>(batteryFitted / 10000 * 12 + batteryFitted / 100 % 100 - 1) : 0;
+}
+
+bool saveHistory() {
+  esp_err_t result = nvs_set_blob(store, "bhist", &hist, sizeof(hist));
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  return result == ESP_OK;
+}
+
+void loadHistory() {
+  size_t length = sizeof(hist);
+  if (!storeReady || nvs_get_blob(store, "bhist", &hist, &length) != ESP_OK || length != sizeof(hist) ||
+      hist.magic != HIST_MAGIC) {
+    hist = History{};
+    hist.magic = HIST_MAGIC;
+  }
+}
+
+// Drops months before the battery was fitted (all of them for a battery fitted today).
+void trimHistory(bool all) {
+  const uint16_t from = fittedMonth();
+  for (HistMonth &m : hist.months) {
+    if (all || m.ym < from) {
+      m = HistMonth{};
+    }
+  }
+  saveHistory();
+}
+
+HistMonth *histMonth(time_t when) {
+  const uint16_t ym = monthOf(when);
+  HistMonth *last = &hist.months[HIST_MONTHS - 1];
+  if (ym == 0 || ym < last->ym) {
+    return nullptr;
+  }
+  if (last->ym != ym) {
+    memmove(&hist.months[0], &hist.months[1], sizeof(HistMonth) * (HIST_MONTHS - 1));
+    *last = HistMonth{ym, 0, 0, 0, 0};
+  }
+  return last;
+}
+
+// Least-squares slope of value per month, over points (ym, value).
+float slopePerMonth(const float *x, const float *y, uint8_t n) {
+  double sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (uint8_t i = 0; i < n; ++i) {
+    sx += x[i];
+    sy += y[i];
+    sxx += x[i] * x[i];
+    sxy += x[i] * y[i];
+  }
+  const double d = n * sxx - sx * sx;
+  return n >= 2 && d > 0 ? static_cast<float>((n * sxy - sx * sy) / d) : NAN;
+}
+
+struct Indicator {
+  float baseline = NAN, current = NAN, end = NAN;  // value when new, now, and at end of life
+  float perMonth = NAN;                             // change per month towards the end (positive = worse)
+  bool yearOnYear = false;
+  int soh = -1;                                     // 0-100
+  float months = NAN;                               // until end of life at this rate
+};
+
+// worse: +1 if a rising value is worse (dip depth), -1 if a falling one is (rest voltage).
+void forecast(Indicator &ind, const uint16_t *ym, const float *value, uint8_t n, float worse) {
+  if (n == 0 || std::isnan(ind.baseline) || (ind.end - ind.baseline) * worse <= 0) {
+    return;
+  }
+  ind.current = value[n - 1];
+  const float span = (ind.end - ind.baseline) * worse;
+  ind.soh = static_cast<int>(lroundf(std::min(100.0f, std::max(0.0f, (ind.end - ind.current) * worse / span * 100))));
+  for (uint8_t i = 0; i < n; ++i) {
+    if (ym[i] == ym[n - 1] - 12) {  // same month a year earlier
+      ind.perMonth = (ind.current - value[i]) * worse / 12;
+      ind.yearOnYear = true;
+    }
+  }
+  if (!ind.yearOnYear && n >= 3) {
+    float x[HIST_MONTHS], y[HIST_MONTHS];
+    const uint8_t first = n > 6 ? n - 6 : 0;
+    for (uint8_t i = first; i < n; ++i) {
+      x[i - first] = ym[i];
+      y[i - first] = value[i];
+    }
+    ind.perMonth = slopePerMonth(x, y, n - first) * worse;
+  }
+  if (ind.soh == 0) {
+    ind.months = 0;
+  } else if (ind.perMonth > 0.0005f) {
+    ind.months = (ind.end - ind.current) * worse / ind.perMonth;
+  }
+}
+
+struct Soh {
+  Indicator crank, rest;
+  int score = -1;
+  float months = NAN;
+  bool early = false;  // forecast from a trend that may be seasonal
+  const char *verdict = "collecting";  // collecting, ok, year, soon
+};
+
+float crankRefDrop();
+
+Soh stateOfHealth() {
+  Soh h;
+  uint16_t ym[HIST_MONTHS];
+  float value[HIST_MONTHS];
+  uint8_t n = 0;
+  for (const CrankMonth &m : crank.months) {  // dips: 40% deeper than the reference is the end
+    if (m.ym && m.starts >= 3) {
+      ym[n] = m.ym;
+      value[n++] = m.sumDrop / m.starts;
+    }
+  }
+  if (crank.refCount >= CRANK_MIN_REF) {
+    h.crank.baseline = crankRefDrop();
+    h.crank.end = h.crank.baseline * 1.4f;
+    forecast(h.crank, ym, value, n, 1);
+  }
+  n = 0;
+  for (const HistMonth &m : hist.months) {  // rest after a full charge: 70% charge is the end
+    if (m.ym && m.rests >= 3) {
+      ym[n] = m.ym;
+      value[n++] = m.sumRestV / m.rests;
+    }
+  }
+  if (n) {
+    h.rest.baseline = value[0];
+    h.rest.end = batteryProfile().restV[7];
+    forecast(h.rest, ym, value, n, -1);
+  }
+  for (const Indicator *ind : {&h.crank, &h.rest}) {
+    if (ind->soh >= 0) {
+      h.score = h.score < 0 ? ind->soh : std::min(h.score, ind->soh);
+    }
+    if (!std::isnan(ind->months) && (std::isnan(h.months) || ind->months < h.months)) {
+      h.months = ind->months;
+      h.early = !ind->yearOnYear;
+    }
+  }
+  const bool trend = !std::isnan(h.crank.perMonth) || !std::isnan(h.rest.perMonth);
+  if (h.score >= 0 && trend) {
+    // an early (possibly seasonal) trend alone doesn't call for a replacement within 6 months
+    const bool soon = !std::isnan(h.months) && h.months <= 6 && (!h.early || h.score <= 25);
+    h.verdict = soon ? "soon" : !std::isnan(h.months) && h.months <= 12 ? "year" : "ok";
+  }
+  return h;
+}
+
+void appendIndicatorJson(String &body, const char *name, const Indicator &ind, unsigned decimals) {
+  body += ",\"";
+  body += name;
+  body += "\":{\"soh\":";
+  body += ind.soh >= 0 ? String(ind.soh) : String("null");
+  body += ",\"baseline\":";
+  body += jsonNumber(ind.baseline, decimals);
+  body += ",\"current\":";
+  body += jsonNumber(ind.current, decimals);
+  body += ",\"end\":";
+  body += jsonNumber(ind.end, decimals);
+  body += ",\"per_month\":";
+  body += jsonNumber(ind.perMonth, 3);
+  body += ",\"months\":";
+  body += jsonNumber(ind.months, 0);
+  body += ",\"year_on_year\":";
+  body += ind.yearOnYear ? "true" : "false";
+  body += '}';
+}
+
+// "soh" object for /api/health: state of health, forecast and the monthly history.
+void appendSohJson(String &body) {
+  const Soh h = stateOfHealth();
+  body += ",\"soh\":{\"score\":";
+  body += h.score >= 0 ? String(h.score) : String("null");
+  body += ",\"months\":";
+  body += jsonNumber(h.months, 0);
+  body += ",\"early\":";
+  body += h.early ? "true" : "false";
+  body += ",\"verdict\":\"";
+  body += h.verdict;
+  body += '"';
+  appendIndicatorJson(body, "crank", h.crank, 2);
+  appendIndicatorJson(body, "rest", h.rest, 2);
+  body += ",\"history\":[";
+  bool first = true;
+  for (const HistMonth &m : hist.months) {
+    if (m.ym == 0) {
+      continue;
+    }
+    char row[128];
+    snprintf(row, sizeof(row), "%s{\"month\":\"%04u-%02u\",\"rests\":%u,\"rest_v\":%s,\"drains\":%u,\"drain_mv\":%s}",
+             first ? "" : ",", m.ym / 12, m.ym % 12 + 1, m.rests, m.rests ? String(m.sumRestV / m.rests, 2).c_str() : "null",
+             m.drains, m.drains ? String(m.sumDrain / m.drains * 1000, 0).c_str() : "null");
+    body += row;
+    first = false;
+  }
+  body += "]}";
+}
+
 // Low-voltage alert: on after 3 readings in a row below the warning level (a crank dip is one
 // reading), off once a reading is 0.1 V above it or charging starts.
 constexpr uint8_t LOW_ALERT_READINGS = 3;
@@ -1549,9 +1780,18 @@ void updateHealth(float voltage) {
       const float rate = drainRate();
       if (!std::isnan(rate)) {
         health.previousDrain = rate;
+        if (HistMonth *m = histMonth(now)) {
+          ++m->drains;
+          m->sumDrain += rate;
+          saveHistory();
+        }
       }
       resetDrain();
       health.chargeVoltage = voltage;
+      if (now - health.lastChargeEpoch > 600) {
+        chargeStartEpoch = now;  // a new drive, not smart charging pausing below 13.2 V mid-drive
+      }
+      restPending = false;
     }
     health.lastChargeEpoch = now;
     if (std::isnan(health.chargeVoltage) || voltage > health.chargeVoltage) {
@@ -1564,9 +1804,20 @@ void updateHealth(float voltage) {
     health.lastRestVoltage = voltage;  // not a reading taken mid-crank
   }
   const bool stateChanged = charging != health.charging;
+  if (!charging && health.charging && chargeStartEpoch && now - chargeStartEpoch >= FULL_CHARGE_S) {
+    restPending = true;  // charging just ended after a long enough drive
+  }
   health.charging = charging;
 
   if (isRested(now)) {
+    if (restPending) {  // first rested reading after a full charge
+      restPending = false;
+      if (HistMonth *m = histMonth(now)) {
+        ++m->rests;
+        m->sumRestV += voltage;
+        saveHistory();
+      }
+    }
     if (health.drainPoints == 0) {
       health.drainStartEpoch = now;
     }
@@ -1835,6 +2086,9 @@ void publishDiscovery() {
       {"binary_sensor", "alert_weak_crank", "Weak crank alert", nullptr, "problem", nullptr, nullptr, false},
       {"binary_sensor", "alert_parked_drain", "Parked drain alert", nullptr, "problem", nullptr, nullptr, false},
       {"binary_sensor", "alert_charging", "Charging fault alert", nullptr, "problem", nullptr, nullptr, false},
+      {"binary_sensor", "alert_replace", "Replacement due alert", nullptr, "problem", nullptr, nullptr, false},
+      {"sensor", "soh", "State of health", "%", nullptr, "measurement", "mdi:battery-heart-variant", false},
+      {"sensor", "replace_forecast", "Replacement forecast", nullptr, nullptr, nullptr, "mdi:calendar-alert", false},
       {"sensor", "alerts", "Alerts", nullptr, nullptr, nullptr, "mdi:alert-outline", false},
       {"sensor", "crank_score", "Cranking score", nullptr, nullptr, "measurement", "mdi:engine-outline", false},
       {"sensor", "crank_health", "Cranking health", nullptr, nullptr, nullptr, "mdi:car-battery", false},
@@ -1924,6 +2178,12 @@ void publishState() {
   appendJsonField(body, "battery_fitted", batteryFitted ? "\"" + formatDate(batteryFitted) + "\"" : String("null"));
   appendJsonField(body, "battery_age", batteryFitted && today
                   ? String((daysOf(today) - daysOf(batteryFitted)) / 365.25f, 1) : String("null"));
+  const Soh soh = stateOfHealth();
+  appendJsonField(body, "soh", soh.score >= 0 ? String(soh.score) : String("null"));
+  const char *forecastText = strcmp(soh.verdict, "soon") == 0 ? "Within about 6 months" :
+                             strcmp(soh.verdict, "year") == 0 ? "Within about a year" :
+                             strcmp(soh.verdict, "ok") == 0 ? "Not within a year" : "Collecting data";
+  appendJsonField(body, "replace_forecast", String("\"") + forecastText + "\"");
   const int crankScoreNow = crankHealth();
   appendJsonField(body, "crank_score", crankScoreNow >= 0 ? String(crankScoreNow) : String("null"));
   const char *grade = crankGrade(crankScoreNow);
@@ -1998,7 +2258,7 @@ void setupMqtt() {
     mqtt.setClient(mqttPlain);
   }
   mqtt.setServer(net.mqttHost, net.mqttPort);
-  mqtt.setBufferSize(2048);  // the state with all alert texts can pass 1 KB
+  mqtt.setBufferSize(3072);  // the state with all alert texts can pass 2 KB
   mqtt.setSocketTimeout(5);
   mqtt.setKeepAlive(30);
 }
@@ -2144,8 +2404,8 @@ bool drainElevated(float drain) {
 // ---- alerts: low voltage, weak crank, high parked drain, charging fault ----
 // Each stays on while its cause lasts, so Home Assistant notifies once when it turns on.
 struct Alerts {
-  bool low = false, crank = false, drain = false, charging = false;
-  char low_text[48] = "", crank_text[48] = "", drain_text[64] = "", charging_text[64] = "";
+  bool low = false, crank = false, drain = false, charging = false, replace = false;
+  char low_text[48] = "", crank_text[48] = "", drain_text[64] = "", charging_text[64] = "", replace_text[80] = "";
 };
 
 Alerts currentAlerts() {
@@ -2176,13 +2436,19 @@ Alerts currentAlerts() {
     snprintf(a.charging_text, sizeof(a.charging_text), "Charging %s: drive peak %.2f V",
              strcmp(verdict, "low") == 0 ? "low" : "too high", health.chargeVoltage);
   }
+  const Soh soh = stateOfHealth();
+  if (strcmp(soh.verdict, "soon") == 0) {
+    a.replace = true;
+    snprintf(a.replace_text, sizeof(a.replace_text), "Replace soon: health %d%%, likely within %s",
+             soh.score, soh.months < 1 ? "weeks" : soh.months <= 3 ? "about 3 months" : "about 6 months");
+  }
   return a;
 }
 
 void appendAlertsMqtt(String &body) {
   const Alerts a = currentAlerts();
   String all;
-  for (const char *text : {a.low_text, a.crank_text, a.drain_text, a.charging_text}) {
+  for (const char *text : {a.low_text, a.crank_text, a.drain_text, a.charging_text, a.replace_text}) {
     if (*text) {
       all += all.length() ? "; " : "";
       all += text;
@@ -2196,6 +2462,7 @@ void appendAlertsMqtt(String &body) {
   flag("alert_weak_crank", a.crank, a.crank_text);
   flag("alert_parked_drain", a.drain, a.drain_text);
   flag("alert_charging", a.charging, a.charging_text);
+  flag("alert_replace", a.replace, a.replace_text);
   appendJsonField(body, "alerts", String("\"") + (all.length() ? all : String("none")) + "\"");
 }
 
@@ -2204,7 +2471,7 @@ void appendAlertsJson(String &body) {
   const Alerts a = currentAlerts();
   body += ",\"alerts\":[";
   bool first = true;
-  for (const char *text : {a.low_text, a.crank_text, a.drain_text, a.charging_text}) {
+  for (const char *text : {a.low_text, a.crank_text, a.drain_text, a.charging_text, a.replace_text}) {
     if (*text) {
       body += first ? "\"" : ",\"";
       body += text;
@@ -3235,6 +3502,7 @@ void handleWebHealth() {
   body += '}';
   appendTripsJson(body, now);
   appendCrankJson(body);
+  appendSohJson(body);
   body += ",\"crank_v\":";
   body += String(config.crankMv / 1000.0f, 2);
   body += '}';
@@ -3534,6 +3802,7 @@ void handleWebSettingsPost() {
       return;
     }
     rebuildCrank();  // count only this battery's starts
+    trimHistory(false);
     mqttStatePending = true;
   }
   if (nextWeak != weakCrankMv) {
@@ -3741,6 +4010,7 @@ void startWifi() {
       return;
     }
     resetCrank();
+    trimHistory(true);
     if (!saveFitted(today) || !saveCrank()) {
       sendWebError(500, "Cannot save the new battery.");
       return;
@@ -3838,6 +4108,7 @@ void setup() {
     loggingFailed = true;
   }
   loadCrank();
+  loadHistory();
   restoreClock();
   startSampler();
   startWifi();
