@@ -406,12 +406,13 @@ footer.container { padding-block: 0; }
 <label for="set-measure">Reading every<span class="field"><input id="set-measure" name="measure_s" type="number" min="5" max="60" step="1" inputmode="numeric" required><span>s</span></span></label>
 <label for="set-warn">Low-voltage warning<span class="field"><input id="set-warn" name="low_warn_v" type="number" min="11" max="13.2" step="0.05" inputmode="decimal" required><span>V</span></span></label>
 <label for="set-crank">Crank threshold<span class="field"><input id="set-crank" name="crank_v" type="number" min="8" max="12.5" step="0.1" inputmode="decimal" required><span>V</span></span></label>
+<label for="set-weak">Weak crank alert below<span class="field"><input id="set-weak" name="weak_crank_v" type="number" min="6" max="11.5" step="0.1" inputmode="decimal" required><span>V</span></span></label>
 <label class="check" for="set-deep-sleep"><input id="set-deep-sleep" name="deep_sleep" type="checkbox"> Deep sleep between checks</label>
 <p id="deep-sleep-note" class="meta"></p>
 <button id="settings-save" class="btn btn--primary" type="submit">Save settings</button>
 </form>
 <p id="settings-message" class="message" role="status"></p>
-<p class="meta">Shorter sleep catches more engine starts but uses more power. An engine start is captured when the voltage dips below the crank threshold while the board is awake.</p>
+<p class="meta">Shorter sleep catches more engine starts but uses more power. An engine start is captured when the voltage dips below the crank threshold while the board is awake. A captured start that dips below the weak crank level raises an alert; a healthy big diesel can dip to about 9.5 V in the cold.</p>
 </section>
 <section class="card" aria-labelledby="cal-title">
 <h3 id="cal-title">Calibration</h3>
@@ -661,7 +662,8 @@ async function refreshStatus() {
     const sleepText = `${Math.round((status.sleep_s || 600) / 60)} min`;
     byId('sleep-note').textContent = deepSleep ? sleepNotes.on(sleepText) : sleepNotes.off(sleepText);
     byId('battery-state').textContent = batteryStateText(status.battery);
-    byId('low-warning').textContent = status.battery && status.battery.low_warning
+    byId('low-warning').textContent = status.alerts ? status.alerts.join(' · ')
+      : status.battery && status.battery.low_warning
       ? `Below the ${status.battery.low_warn_v.toFixed(2)} V warning level. Charge the battery soon.` : '';
     const pause = deepSleep ? 'Sleep' : 'Idle';
     byId('sleep').textContent = status.live_active ? `${pause} held while Live is open`
@@ -1698,6 +1700,7 @@ async function loadSettings() {
     form.measure_s.value = cfg.measure_s;
     form.low_warn_v.value = cfg.low_warn_v.toFixed(2);
     form.crank_v.value = cfg.crank_v.toFixed(1);
+    form.weak_crank_v.value = cfg.weak_crank_v.toFixed(1);
     form.deep_sleep.checked = cfg.deep_sleep_enabled;
     deepSleepNote();
     const bform = byId('battery-form');
@@ -1744,6 +1747,7 @@ byId('settings-form').addEventListener('submit', event => {
   postForm(byId('settings-save'), byId('settings-message'), '/api/settings', {
     sleep_s: String(Number(form.sleep_min.value) * 60), awake_s: form.awake_s.value,
     measure_s: form.measure_s.value, low_warn_v: form.low_warn_v.value, crank_v: form.crank_v.value,
+    weak_crank_v: form.weak_crank_v.value,
     deep_sleep: form.deep_sleep.checked ? '1' : '0'
   }, () => 'Settings saved. New timing applies from the next cycle.');
 });

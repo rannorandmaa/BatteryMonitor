@@ -14,6 +14,7 @@ ESP32-C3 firmware that watches a 12 V car battery and shows the results on a pho
 - **Drives.** Each charging period is logged as a drive (`trips.csv`): start, duration, highest and average charging voltage, and the resting voltage before it. The board stays awake while the engine runs (up to 3 h), so durations are accurate. A weekly summary warns when most drives are under 10 min and none reach 30 min, which usually means the battery is not getting recharged.
 - **After parking.** Hourly average voltage for 48 h after each drive. It shows when the voltage levelled off and how fast it fell 3 to 8 h after parking. Faster than 8 mV/h suggests something kept the car awake. Cold nights also lower the voltage, so treat a single warning as a hint.
 - **Charging system check.** Shows the alternator voltage on the last drive, flags undercharging and overcharging from the highest reading of each drive (AGM 13.6 to 15.5 V, EFB 13.6 to 15.3 V, flooded 13.5 to 15.2 V, lithium 13.9 to 14.8 V; smart charging such as an Audi SQ7's runs at about 15.1 V in the cold), and gives an experimental ripple estimate.
+- **Alerts.** Four problem sensors for Home Assistant, each with a reason a notification can show: low voltage (3 readings in a row below the warning level), weak crank (a captured start dipping below the weak-crank level, 8.8 V by default), parked drain (the car not going to sleep after parking, or drain twice the last parked period) and charging fault (a drive peak outside the normal range). Active alerts are also listed on the Overview tab.
 - **Daily summaries.** One row per day in `daily.csv`: min, max, average, lowest rested voltage, number of readings and number of starts.
 - **Live view.** Min, max and average for every 5 ms, drawn as a chart over 5 s to 10 min. Use it to see cranking dips and load spikes. The board stays awake while the Live tab is open.
 - **Settings in the browser.** Battery type and capacity, sleep and awake times, the reading interval, the low-voltage warning, the crank threshold, calibration against a multimeter, clock setting, clearing the logs and formatting the flash.
@@ -125,6 +126,30 @@ Leave a phone in the car with its hotspot on and the board joins it while it is 
 
 Set the hotspot and MQTT server in **Settings → Connections** (or, before the first flash, in `include/wifi_secrets.h`). The phone uses mobile data, so the broker must be reachable from the internet: forward a TLS port to Mosquitto on Home Assistant, or bridge a cloud broker into it. Use `MQTT_TLS 1`; add `MQTT_CA_CERT` so the board also checks the server certificate.
 
+### Phone notifications
+
+Each board publishes four alert sensors, such as `binary_sensor.audi_sq7_battery_alert_low_voltage`, plus `alert_weak_crank`, `alert_parked_drain` and `alert_charging`. A sensor stays on while its cause lasts, and its `detail` attribute holds the reason, for example "Low voltage: 11.85 V". An automation that notifies when one turns on therefore sends one message per problem, not one per reading:
+
+```yaml
+alias: Car battery alerts
+mode: parallel
+triggers:
+  - trigger: state
+    entity_id:
+      - binary_sensor.audi_sq7_battery_alert_low_voltage
+      - binary_sensor.audi_sq7_battery_alert_weak_crank
+      - binary_sensor.audi_sq7_battery_alert_parked_drain
+      - binary_sensor.audi_sq7_battery_alert_charging
+    to: "on"
+actions:
+  - action: notify.mobile_app_your_phone
+    data:
+      title: "{{ trigger.to_state.name }}"
+      message: "{{ trigger.to_state.attributes.detail }}"
+```
+
+Add each board's four sensors to the list, and use your phone's `notify.mobile_app_…` action. The **Alerts** sensor sums up all active alerts in one text, for a dashboard.
+
 State is retained on `car_battery/<id>/state`, so Home Assistant keeps the last values while the board sleeps. The **Awake** entity shows when it is online, which is about 1 minute in every 11 with the default settings. If the hotspot is missing, the board tries for 20 s and then again every 2 minutes.
 
 ## Several cars
@@ -137,7 +162,7 @@ Give each board its car's name in **Settings → Connections → Car name**, for
 - **Phone hotspot or home Wi-Fi:** the board appears as `battery-audi-sq7` and opens at **http://battery-audi-sq7.local**, so you don't need its IP address. Windows, macOS, iPhone and Linux resolve `.local` names; on Android it depends on the phone, so the IP (in **Settings → Network**) is the fallback. With deep sleep on, the board answers only while it is awake.
 - **Home Assistant:** each board is its own device, "Audi SQ7 battery", with entities such as `sensor.audi_sq7_battery_voltage`. The MQTT state carries `"car": "Audi SQ7"`, and topics use the board's hardware ID (`car_battery/car_battery_a1b2c3/state`), so they stay the same if you rename the car.
 
-Name the car before Home Assistant first sees the board: Home Assistant keeps the entity IDs it created first and only updates the device name. Accented letters become plain ones in the Wi-Fi name and file names (Škoda becomes `skoda`). To name a board before its first boot, set `CAR_NAME` in `include/wifi_secrets.h`.
+Name the car before Home Assistant first sees the board: Home Assistant keeps the entity IDs it created first and only updates the device name. (Before v1.6.0 the board asked for car-named IDs in a way current Home Assistant ignores, so entities created by older firmware are named `car_battery_…`.) Accented letters become plain ones in the Wi-Fi name and file names (Škoda becomes `skoda`). To name a board before its first boot, set `CAR_NAME` in `include/wifi_secrets.h`.
 
 ## Firmware updates
 

@@ -404,12 +404,13 @@ footer.container { padding-block: 0; }
 <label for="set-measure">Reading every<span class="field"><input id="set-measure" name="measure_s" type="number" min="5" max="60" step="1" inputmode="numeric" required><span>s</span></span></label>
 <label for="set-warn">Low-voltage warning<span class="field"><input id="set-warn" name="low_warn_v" type="number" min="11" max="13.2" step="0.05" inputmode="decimal" required><span>V</span></span></label>
 <label for="set-crank">Crank threshold<span class="field"><input id="set-crank" name="crank_v" type="number" min="8" max="12.5" step="0.1" inputmode="decimal" required><span>V</span></span></label>
+<label for="set-weak">Weak crank alert below<span class="field"><input id="set-weak" name="weak_crank_v" type="number" min="6" max="11.5" step="0.1" inputmode="decimal" required><span>V</span></span></label>
 <label class="check" for="set-deep-sleep"><input id="set-deep-sleep" name="deep_sleep" type="checkbox"> Deep sleep between checks</label>
 <p id="deep-sleep-note" class="meta"></p>
 <button id="settings-save" class="btn btn--primary" type="submit">Save settings</button>
 </form>
 <p id="settings-message" class="message" role="status"></p>
-<p class="meta">Shorter sleep catches more engine starts but uses more power. An engine start is captured when the voltage dips below the crank threshold while the board is awake.</p>
+<p class="meta">Shorter sleep catches more engine starts but uses more power. An engine start is captured when the voltage dips below the crank threshold while the board is awake. A captured start that dips below the weak crank level raises an alert; a healthy big diesel can dip to about 9.5 V in the cold.</p>
 </section>
 <section class="card" aria-labelledby="cal-title">
 <h3 id="cal-title">Calibration</h3>
@@ -637,13 +638,13 @@ footer.container { padding-block: 0; }
   const latestReadingTime = () => readingTimes(1, Date.now())[0];
 
   // ---- sample data per endpoint ----
-  const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true,
+  const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true, weak_crank_v: 8.8,
                     battery_type: 'agm', capacity_ah: 105};
   const profiles = {
-    agm: {label: 'AGM', low: 13.6, high: 15.5, warn: 12.0, crank: 11.5, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
-    efb: {label: 'EFB', low: 13.6, high: 15.3, warn: 12.0, crank: 11.5, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
-    flooded: {label: 'Standard (flooded)', low: 13.5, high: 15.2, warn: 12.0, crank: 11.5, rest: [11.89, 11.98, 12.06, 12.15, 12.24, 12.32, 12.40, 12.48, 12.55, 12.62, 12.68]},
-    lifepo4: {label: 'Lithium (LiFePO4)', low: 13.9, high: 14.8, warn: 12.8, crank: 12.0, flat: true, rest: [10.00, 12.00, 12.80, 12.90, 13.00, 13.05, 13.10, 13.20, 13.30, 13.40, 13.60]}
+    agm: {label: 'AGM', low: 13.6, high: 15.5, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
+    efb: {label: 'EFB', low: 13.6, high: 15.3, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
+    flooded: {label: 'Standard (flooded)', low: 13.5, high: 15.2, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.89, 11.98, 12.06, 12.15, 12.24, 12.32, 12.40, 12.48, 12.55, 12.62, 12.68]},
+    lifepo4: {label: 'Lithium (LiFePO4)', low: 13.9, high: 14.8, warn: 12.8, crank: 12.0, weak: 10.5, flat: true, rest: [10.00, 12.00, 12.80, 12.90, 13.00, 13.05, 13.10, 13.20, 13.30, 13.40, 13.60]}
   };
   const profile = () => profiles[settings.battery_type];
   const soc = v => {
@@ -677,7 +678,7 @@ footer.container { padding-block: 0; }
       voltage_v: Number(restingVoltage(latestReadingTime()).toFixed(3)),
       measurement_age_s: e % 10, filesystem_ready: true, logging_failed: false,
       uptime_s: uptimeOffset + e, sleep_in_s: 60 - ((uptimeOffset + e) % 60), next_check_in_s: 10 - (e % 10),
-      sleep_s: settings.sleep_s, deep_sleep_enabled: settings.deep_sleep_enabled, live_active: live.active(),
+      sleep_s: settings.sleep_s, deep_sleep_enabled: settings.deep_sleep_enabled, live_active: live.active(), alerts: [],
       storage_total_bytes: 1441792, storage_used_bytes: 331776 + e * 26, battery: battery()
     };
   }
@@ -870,12 +871,14 @@ footer.container { padding-block: 0; }
           if (form.has('measure_s')) settings.measure_s = n('measure_s');
           if (form.has('low_warn_v')) settings.low_warn_v = n('low_warn_v');
           if (form.has('crank_v')) settings.crank_v = n('crank_v');
+          if (form.has('weak_crank_v')) settings.weak_crank_v = n('weak_crank_v');
           if (form.has('deep_sleep')) settings.deep_sleep_enabled = form.get('deep_sleep') === '1';
           const type = form.get('battery_type');
           if (profiles[type] && type !== settings.battery_type) {
             const from = profile(), to = profiles[type];
             if (!form.has('low_warn_v') && settings.low_warn_v === from.warn) settings.low_warn_v = to.warn;
             if (!form.has('crank_v') && settings.crank_v === from.crank) settings.crank_v = to.crank;
+            if (!form.has('weak_crank_v') && settings.weak_crank_v === from.weak) settings.weak_crank_v = to.weak;
             settings.battery_type = type;
           }
           if (form.has('capacity_ah')) settings.capacity_ah = n('capacity_ah');
@@ -1064,7 +1067,8 @@ async function refreshStatus() {
     const sleepText = `${Math.round((status.sleep_s || 600) / 60)} min`;
     byId('sleep-note').textContent = deepSleep ? sleepNotes.on(sleepText) : sleepNotes.off(sleepText);
     byId('battery-state').textContent = batteryStateText(status.battery);
-    byId('low-warning').textContent = status.battery && status.battery.low_warning
+    byId('low-warning').textContent = status.alerts ? status.alerts.join(' · ')
+      : status.battery && status.battery.low_warning
       ? `Below the ${status.battery.low_warn_v.toFixed(2)} V warning level. Charge the battery soon.` : '';
     const pause = deepSleep ? 'Sleep' : 'Idle';
     byId('sleep').textContent = status.live_active ? `${pause} held while Live is open`
@@ -2101,6 +2105,7 @@ async function loadSettings() {
     form.measure_s.value = cfg.measure_s;
     form.low_warn_v.value = cfg.low_warn_v.toFixed(2);
     form.crank_v.value = cfg.crank_v.toFixed(1);
+    form.weak_crank_v.value = cfg.weak_crank_v.toFixed(1);
     form.deep_sleep.checked = cfg.deep_sleep_enabled;
     deepSleepNote();
     const bform = byId('battery-form');
@@ -2147,6 +2152,7 @@ byId('settings-form').addEventListener('submit', event => {
   postForm(byId('settings-save'), byId('settings-message'), '/api/settings', {
     sleep_s: String(Number(form.sleep_min.value) * 60), awake_s: form.awake_s.value,
     measure_s: form.measure_s.value, low_warn_v: form.low_warn_v.value, crank_v: form.crank_v.value,
+    weak_crank_v: form.weak_crank_v.value,
     deep_sleep: form.deep_sleep.checked ? '1' : '0'
   }, () => 'Settings saved. New timing applies from the next cycle.');
 });

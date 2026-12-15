@@ -92,13 +92,13 @@
   const latestReadingTime = () => readingTimes(1, Date.now())[0];
 
   // ---- sample data per endpoint ----
-  const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true,
+  const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true, weak_crank_v: 8.8,
                     battery_type: 'agm', capacity_ah: 105};
   const profiles = {
-    agm: {label: 'AGM', low: 13.6, high: 15.5, warn: 12.0, crank: 11.5, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
-    efb: {label: 'EFB', low: 13.6, high: 15.3, warn: 12.0, crank: 11.5, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
-    flooded: {label: 'Standard (flooded)', low: 13.5, high: 15.2, warn: 12.0, crank: 11.5, rest: [11.89, 11.98, 12.06, 12.15, 12.24, 12.32, 12.40, 12.48, 12.55, 12.62, 12.68]},
-    lifepo4: {label: 'Lithium (LiFePO4)', low: 13.9, high: 14.8, warn: 12.8, crank: 12.0, flat: true, rest: [10.00, 12.00, 12.80, 12.90, 13.00, 13.05, 13.10, 13.20, 13.30, 13.40, 13.60]}
+    agm: {label: 'AGM', low: 13.6, high: 15.5, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
+    efb: {label: 'EFB', low: 13.6, high: 15.3, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
+    flooded: {label: 'Standard (flooded)', low: 13.5, high: 15.2, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.89, 11.98, 12.06, 12.15, 12.24, 12.32, 12.40, 12.48, 12.55, 12.62, 12.68]},
+    lifepo4: {label: 'Lithium (LiFePO4)', low: 13.9, high: 14.8, warn: 12.8, crank: 12.0, weak: 10.5, flat: true, rest: [10.00, 12.00, 12.80, 12.90, 13.00, 13.05, 13.10, 13.20, 13.30, 13.40, 13.60]}
   };
   const profile = () => profiles[settings.battery_type];
   const soc = v => {
@@ -132,7 +132,7 @@
       voltage_v: Number(restingVoltage(latestReadingTime()).toFixed(3)),
       measurement_age_s: e % 10, filesystem_ready: true, logging_failed: false,
       uptime_s: uptimeOffset + e, sleep_in_s: 60 - ((uptimeOffset + e) % 60), next_check_in_s: 10 - (e % 10),
-      sleep_s: settings.sleep_s, deep_sleep_enabled: settings.deep_sleep_enabled, live_active: live.active(),
+      sleep_s: settings.sleep_s, deep_sleep_enabled: settings.deep_sleep_enabled, live_active: live.active(), alerts: [],
       storage_total_bytes: 1441792, storage_used_bytes: 331776 + e * 26, battery: battery()
     };
   }
@@ -325,12 +325,14 @@
           if (form.has('measure_s')) settings.measure_s = n('measure_s');
           if (form.has('low_warn_v')) settings.low_warn_v = n('low_warn_v');
           if (form.has('crank_v')) settings.crank_v = n('crank_v');
+          if (form.has('weak_crank_v')) settings.weak_crank_v = n('weak_crank_v');
           if (form.has('deep_sleep')) settings.deep_sleep_enabled = form.get('deep_sleep') === '1';
           const type = form.get('battery_type');
           if (profiles[type] && type !== settings.battery_type) {
             const from = profile(), to = profiles[type];
             if (!form.has('low_warn_v') && settings.low_warn_v === from.warn) settings.low_warn_v = to.warn;
             if (!form.has('crank_v') && settings.crank_v === from.crank) settings.crank_v = to.crank;
+            if (!form.has('weak_crank_v') && settings.weak_crank_v === from.weak) settings.weak_crank_v = to.weak;
             settings.battery_type = type;
           }
           if (form.has('capacity_ah')) settings.capacity_ah = n('capacity_ah');

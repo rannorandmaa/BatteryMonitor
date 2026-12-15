@@ -114,25 +114,27 @@ struct BatteryProfile {
   float chargeHigh;  // drive peak above this: overcharging
   uint16_t warnMv;   // default low-voltage warning
   uint16_t crankMv;  // default crank threshold
+  uint16_t weakMv;   // default weak-crank alert level: lowest voltage of a start below this
   bool flat;         // voltage hardly moves with charge: no mA or days estimates
 };
 constexpr BatteryProfile BATTERY_PROFILES[] = {
     {"agm", "AGM", {11.80f, 11.95f, 12.05f, 12.15f, 12.25f, 12.35f, 12.45f, 12.55f, 12.65f, 12.75f, 12.85f},
-     13.2f, 13.6f, 15.5f, 12000, 11500, false},
+     13.2f, 13.6f, 15.5f, 12000, 11500, 8800, false},
     {"efb", "EFB", {11.90f, 12.00f, 12.10f, 12.18f, 12.26f, 12.34f, 12.42f, 12.50f, 12.58f, 12.65f, 12.72f},
-     13.2f, 13.6f, 15.3f, 12000, 11500, false},
+     13.2f, 13.6f, 15.3f, 12000, 11500, 8800, false},
     {"flooded", "Standard (flooded)",
      {11.89f, 11.98f, 12.06f, 12.15f, 12.24f, 12.32f, 12.40f, 12.48f, 12.55f, 12.62f, 12.68f},
-     13.2f, 13.5f, 15.2f, 12000, 11500, false},
+     13.2f, 13.5f, 15.2f, 12000, 11500, 8800, false},
     {"lifepo4", "Lithium (LiFePO4)",
      {10.00f, 12.00f, 12.80f, 12.90f, 13.00f, 13.05f, 13.10f, 13.20f, 13.30f, 13.40f, 13.60f},
-     13.7f, 13.9f, 14.8f, 12800, 12000, true},
+     13.7f, 13.9f, 14.8f, 12800, 12000, 10500, true},
 };
 constexpr uint8_t BATTERY_PROFILE_COUNT = sizeof(BATTERY_PROFILES) / sizeof(BATTERY_PROFILES[0]);
 constexpr uint16_t CAPACITY_MIN_AH = 2;
 constexpr uint16_t CAPACITY_MAX_AH = 250;
 uint8_t batteryType = 0;     // index into BATTERY_PROFILES; AGM by default
 uint16_t batteryAh = 0;      // 0 = not set
+uint16_t weakCrankMv = 8800; // weak-crank alert level, NVS key "weakmv"
 const BatteryProfile &batteryProfile() { return BATTERY_PROFILES[batteryType]; }
 constexpr time_t REST_SECONDS = 2 * 3600;      // after charging, voltage settles for ~2 h
 constexpr uint32_t CRANK_MARGIN_MV = 300;      // a dip must start this far above the threshold
@@ -185,6 +187,7 @@ constexpr Range AWAKE_RANGE = {20, 600};
 constexpr Range MEASURE_RANGE = {5, 60};
 constexpr Range LOW_WARN_RANGE = {11000, 13200};
 constexpr Range CRANK_RANGE = {8000, 12500};
+constexpr Range WEAK_CRANK_RANGE = {6000, 11500};
 constexpr Range CALIBRATION_RANGE = {800000, 1200000};
 Config config = DEFAULT_CONFIG;
 volatile float voltageScale = DIVIDER_RATIO;      // read by the sampler task
@@ -678,6 +681,24 @@ void loadBattery() {
   if (storeReady && nvs_get_u16(store, "bah", &ah) == ESP_OK && capacityValid(ah)) {
     batteryAh = ah;
   }
+  uint16_t weak = batteryProfile().weakMv;
+  if (storeReady && nvs_get_u16(store, "weakmv", &weak) == ESP_OK && weak >= 6000 && weak <= 11500) {
+    weakCrankMv = weak;
+  } else {
+    weakCrankMv = batteryProfile().weakMv;
+  }
+}
+
+bool saveWeakCrank(uint16_t mv) {
+  esp_err_t result = nvs_set_u16(store, "weakmv", mv);
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  if (result != ESP_OK) {
+    return false;
+  }
+  weakCrankMv = mv;
+  return true;
 }
 
 bool saveBattery(uint8_t type, uint16_t ah) {
@@ -1216,11 +1237,24 @@ void serviceCrankEvents() {
 
 void updateTrips(time_t now, float voltage, bool charging);
 
+// Low-voltage alert: on after 3 readings in a row below the warning level (a crank dip is one
+// reading), off once a reading is 0.1 V above it or charging starts.
+constexpr uint8_t LOW_ALERT_READINGS = 3;
+RTC_DATA_ATTR uint8_t lowReadings = 0;
+RTC_DATA_ATTR bool lowAlertOn = false;
+
 // Called with every logged reading.
 void updateHealth(float voltage) {
   const time_t now = time(nullptr);
   rollDay(now);
   const bool charging = voltage >= batteryProfile().chargingV;
+  const float warn = config.lowWarnMv / 1000.0f;
+  if (charging || voltage >= warn + 0.1f) {
+    lowReadings = 0;
+    lowAlertOn = false;
+  } else if (voltage < warn && lowReadings < LOW_ALERT_READINGS) {
+    lowAlertOn = ++lowReadings >= LOW_ALERT_READINGS;
+  }
   const uint32_t ripple = ripplePpMv.load();
   if (charging) {
     if (!health.charging) {
@@ -1347,6 +1381,7 @@ void appendBatteryJson(String &body) {
 
 // ---- phone hotspot, clock sync and MQTT for Home Assistant ----
 void appendTripsMqtt(String &body, time_t now);  // defined with the drives
+void appendAlertsMqtt(String &body);             // defined with the drives
 constexpr uint32_t HOTSPOT_TRY_MS = 20000;     // give up joining after this long...
 constexpr uint32_t HOTSPOT_RETRY_MS = 120000;  // ...and try again this much later
 constexpr uint32_t MQTT_RETRY_MS = 10000;
@@ -1443,6 +1478,7 @@ void serviceNtp() {
 RTC_DATA_ATTR time_t lastStartEpoch = 0;
 RTC_DATA_ATTR float lastStartBefore = NAN;
 RTC_DATA_ATTR float lastStartMin = NAN;
+RTC_DATA_ATTR float weakStartMin = NAN;   // lowest voltage of the last captured start if weak, else NAN
 RTC_DATA_ATTR float lastStartAfter = NAN;
 bool mqttStatePending = false;
 bool mqttDiscoveryPending = false;  // battery changed: announce the new device model
@@ -1451,6 +1487,9 @@ void recordLastStart(time_t when, float before, float min, float after) {
   lastStartEpoch = when;
   lastStartBefore = before;
   lastStartMin = min;
+  if (!std::isnan(min)) {  // inferred starts have no dip data and leave the alert as it is
+    weakStartMin = min * 1000 < weakCrankMv ? min : NAN;
+  }
   lastStartAfter = after;
   mqttStatePending = true;
 }
@@ -1502,12 +1541,18 @@ void publishDiscovery() {
       {"sensor", "last_drive_min", "Last drive", "min", "duration", "measurement", nullptr, false},
       {"sensor", "park_check", "After parking", nullptr, nullptr, nullptr, "mdi:sleep", false},
       {"sensor", "park_drain", "Fall 3-8 h after parking", "mV/h", nullptr, "measurement", "mdi:battery-arrow-down-outline", false},
+      {"binary_sensor", "alert_low_voltage", "Low voltage alert", nullptr, "problem", nullptr, nullptr, false},
+      {"binary_sensor", "alert_weak_crank", "Weak crank alert", nullptr, "problem", nullptr, nullptr, false},
+      {"binary_sensor", "alert_parked_drain", "Parked drain alert", nullptr, "problem", nullptr, nullptr, false},
+      {"binary_sensor", "alert_charging", "Charging fault alert", nullptr, "problem", nullptr, nullptr, false},
+      {"sensor", "alerts", "Alerts", nullptr, nullptr, nullptr, "mdi:alert-outline", false},
       {"sensor", "firmware", "Firmware", nullptr, nullptr, nullptr, "mdi:chip", true},
       {"sensor", "updated", "Last reading", nullptr, "timestamp", nullptr, nullptr, true},
       {"sensor", "rssi", "Hotspot signal", "dBm", "signal_strength", "measurement", nullptr, true},
       {"binary_sensor", "online", "Awake", nullptr, "connectivity", nullptr, nullptr, true},
   };
-  // Entity ids like sensor.audi_sq7_battery_voltage; unnamed boards keep sensor.car_battery_voltage.
+  // Entity ids like sensor.audi_sq7_battery_voltage (unnamed: sensor.car_battery_voltage). Home Assistant
+  // uses default_entity_id only when it first creates an entity; later renames keep the old id.
   char objectPrefix[CAR_NAME_MAX + 1];
   copyText(objectPrefix, sizeof(objectPrefix), carSlug);
   for (char *p = objectPrefix; *p; ++p) {
@@ -1527,8 +1572,8 @@ void publishDiscovery() {
   for (const Entity &e : entities) {
     snprintf(topic, sizeof(topic), "%s/%s/%s/%s/config", DISCOVERY_PREFIX, e.component, deviceId, e.key);
     int n = snprintf(payload, sizeof(payload),
-                     "{\"name\":\"%s\",\"unique_id\":\"%s_%s\",\"object_id\":\"%s_battery_%s\"",
-                     e.name, deviceId, e.key, objectPrefix, e.key);
+                     "{\"name\":\"%s\",\"unique_id\":\"%s_%s\",\"default_entity_id\":\"%s.%s_battery_%s\"",
+                     e.name, deviceId, e.key, e.component, objectPrefix, e.key);
     if (strcmp(e.key, "online") == 0) {
       n += snprintf(payload + n, sizeof(payload) - n,
                     ",\"state_topic\":\"%s\",\"payload_on\":\"online\",\"payload_off\":\"offline\"",
@@ -1536,6 +1581,11 @@ void publishDiscovery() {
     } else {
       n += snprintf(payload + n, sizeof(payload) - n,
                     ",\"state_topic\":\"%s\",\"value_template\":\"{{ value_json.%s }}\"", stateTopic, e.key);
+    }
+    if (strncmp(e.key, "alert_", 6) == 0) {  // attribute "detail" carries the reason for notifications
+      n += snprintf(payload + n, sizeof(payload) - n,
+                    ",\"json_attributes_topic\":\"%s\",\"json_attributes_template\":"
+                    "\"{{ {'detail': value_json.%s_text} | tojson }}\"", stateTopic, e.key);
     }
     if (e.unit) n += snprintf(payload + n, sizeof(payload) - n, ",\"unit_of_measurement\":\"%s\"", e.unit);
     if (e.deviceClass) n += snprintf(payload + n, sizeof(payload) - n, ",\"device_class\":\"%s\"", e.deviceClass);
@@ -1575,6 +1625,7 @@ void publishState() {
   appendJsonField(body, "last_start_min", jsonNumber(lastStartMin, 2));
   appendJsonField(body, "last_start_after", jsonNumber(lastStartAfter, 2));
   appendTripsMqtt(body, now);
+  appendAlertsMqtt(body);
   appendJsonField(body, "firmware", "\"" FIRMWARE_VERSION "\"");
   appendJsonField(body, "updated", clockReady() ? jsonTimestamp(now) : String("null"));
   appendJsonField(body, "rssi", String(WiFi.RSSI()));
@@ -1643,7 +1694,7 @@ void setupMqtt() {
     mqtt.setClient(mqttPlain);
   }
   mqtt.setServer(net.mqttHost, net.mqttPort);
-  mqtt.setBufferSize(1024);
+  mqtt.setBufferSize(2048);  // the state with all alert texts can pass 1 KB
   mqtt.setSocketTimeout(5);
   mqtt.setKeepAlive(30);
 }
@@ -1771,6 +1822,93 @@ ParkAnalysis analysePark() {
 
 const char *parkVerdict(const ParkAnalysis &a) {
   return std::isnan(a.earlyMvH) ? nullptr : a.earlyMvH > PARK_AWAKE_MV_H ? "awake" : "ok";
+}
+
+// Charging verdict from the highest reading of the current or last drive; nullptr if none yet.
+const char *chargeVerdict() {
+  const float peak = health.chargeVoltage;
+  return std::isnan(peak) ? nullptr : peak < batteryProfile().chargeLow ? "low" :
+         peak > batteryProfile().chargeHigh ? "high" : "ok";
+}
+
+// Drain at least twice that of the previous parked period, and clearly above it.
+bool drainElevated(float drain) {
+  return !std::isnan(drain) && !std::isnan(health.previousDrain) && drain > 0.05f &&
+         drain > health.previousDrain * 2 && drain > health.previousDrain + 0.03f;
+}
+
+// ---- alerts: low voltage, weak crank, high parked drain, charging fault ----
+// Each stays on while its cause lasts, so Home Assistant notifies once when it turns on.
+struct Alerts {
+  bool low = false, crank = false, drain = false, charging = false;
+  char low_text[48] = "", crank_text[48] = "", drain_text[64] = "", charging_text[64] = "";
+};
+
+Alerts currentAlerts() {
+  Alerts a;
+  a.low = lowAlertOn && voltagePresent;
+  if (a.low) {
+    snprintf(a.low_text, sizeof(a.low_text), "Low voltage: %.2f V", lastVoltage);
+  }
+  a.crank = !std::isnan(weakStartMin);
+  if (a.crank) {
+    snprintf(a.crank_text, sizeof(a.crank_text), "Weak crank: dipped to %.2f V", weakStartMin);
+  }
+  const ParkAnalysis park = analysePark();
+  const char *parked = trips.open ? nullptr : parkVerdict(park);
+  const float drain = drainRate();
+  if (parked && strcmp(parked, "awake") == 0) {
+    a.drain = true;
+    snprintf(a.drain_text, sizeof(a.drain_text), "Parked drain: falling %.0f mV/h after parking",
+             park.earlyMvH);
+  } else if (drainElevated(drain)) {
+    a.drain = true;
+    snprintf(a.drain_text, sizeof(a.drain_text), "Parked drain: %.0f mV/day, twice the last", drain * 1000);
+  }
+  // Too high counts at once; too low only once the drive is over, as the peak starts low.
+  const char *verdict = chargeVerdict();
+  if (verdict && (strcmp(verdict, "high") == 0 || (strcmp(verdict, "low") == 0 && !health.charging))) {
+    a.charging = true;
+    snprintf(a.charging_text, sizeof(a.charging_text), "Charging %s: drive peak %.2f V",
+             strcmp(verdict, "low") == 0 ? "low" : "too high", health.chargeVoltage);
+  }
+  return a;
+}
+
+void appendAlertsMqtt(String &body) {
+  const Alerts a = currentAlerts();
+  String all;
+  for (const char *text : {a.low_text, a.crank_text, a.drain_text, a.charging_text}) {
+    if (*text) {
+      all += all.length() ? "; " : "";
+      all += text;
+    }
+  }
+  auto flag = [&](const char *key, bool on, const char *text) {
+    appendJsonField(body, key, on ? "\"ON\"" : "\"OFF\"");
+    appendJsonField(body, (String(key) + "_text").c_str(), String("\"") + text + "\"");
+  };
+  flag("alert_low_voltage", a.low, a.low_text);
+  flag("alert_weak_crank", a.crank, a.crank_text);
+  flag("alert_parked_drain", a.drain, a.drain_text);
+  flag("alert_charging", a.charging, a.charging_text);
+  appendJsonField(body, "alerts", String("\"") + (all.length() ? all : String("none")) + "\"");
+}
+
+// "alerts": list of active alert texts, for the dashboard.
+void appendAlertsJson(String &body) {
+  const Alerts a = currentAlerts();
+  body += ",\"alerts\":[";
+  bool first = true;
+  for (const char *text : {a.low_text, a.crank_text, a.drain_text, a.charging_text}) {
+    if (*text) {
+      body += first ? "\"" : ",\"";
+      body += text;
+      body += '"';
+      first = false;
+    }
+  }
+  body += ']';
 }
 
 void closeTrip() {
@@ -2430,6 +2568,7 @@ void handleWebStatus() {
   body += deepSleepEnabled ? "true" : "false";
   body += ",\"live_active\":";
   body += liveActive() ? "true" : "false";
+  appendAlertsJson(body);
   size_t storageTotal = 0;
   size_t storageUsed = 0;
   const bool storageKnown = filesystemReady &&
@@ -2735,9 +2874,7 @@ void handleWebHealth() {
   const bool chargingNow = voltageChecked && lastVoltage >= batteryProfile().chargingV;
   const float chargeV = chargingNow ? lastVoltage : health.chargeVoltage;
   const float peakV = health.chargeVoltage;
-  const char *verdict = std::isnan(peakV) ? nullptr :
-                        peakV < batteryProfile().chargeLow ? "low" :
-                        peakV > batteryProfile().chargeHigh ? "high" : "ok";
+  const char *verdict = chargeVerdict();
   body += ",\"charging\":{\"now\":";
   body += chargingNow ? "true" : "false";
   body += ",\"voltage_v\":";
@@ -2776,8 +2913,7 @@ void handleWebHealth() {
   body += jsonNumber(days, 1);
   body += ",\"ma\":";
   body += jsonNumber(drainMilliamps(drain), 0);
-  const bool elevated = !std::isnan(drain) && !std::isnan(health.previousDrain) && drain > 0.05f &&
-                        drain > health.previousDrain * 2 && drain > health.previousDrain + 0.03f;
+  const bool elevated = drainElevated(drain);
   body += ",\"elevated\":";
   body += elevated ? "true" : "false";
   body += "},\"today\":{\"min_v\":";
@@ -2971,6 +3107,8 @@ void appendSettingsJson(String &body) {
   body += batteryProfile().key;
   body += "\",\"capacity_ah\":";
   body += String(batteryAh);
+  body += ",\"weak_crank_v\":";
+  body += String(weakCrankMv / 1000.0f, 1);
   body += '}';
 }
 
@@ -3033,9 +3171,18 @@ void handleWebSettingsPost() {
   if (!webServer.hasArg("crank_v") && next.crankMv == from.crankMv) {
     next.crankMv = to.crankMv;
   }
+  uint16_t nextWeak = weakCrankMv;
+  field("weak_crank_v", 1000, nextWeak);
+  if (!webServer.hasArg("weak_crank_v") && nextWeak == from.weakMv) {
+    nextWeak = to.weakMv;
+  }
+  if (!inRange(nextWeak, WEAK_CRANK_RANGE)) {
+    ok = false;
+  }
   if (!ok || !configValid(next)) {
     sendWebError(400, "Out of range. Sleep 60-3600 s, awake 20-600 s, readings every 5-60 s and "
-                      "shorter than awake, warning 11.0-13.2 V, crank threshold 8.0-12.5 V.");
+                      "shorter than awake, warning 11.0-13.2 V, crank threshold 8.0-12.5 V, "
+                      "weak crank alert 6.0-11.5 V.");
     return;
   }
   uint16_t nextAh = batteryAh;
@@ -3063,6 +3210,13 @@ void handleWebSettingsPost() {
       simulatedSleepActive = false;  // end an idle period; sleep after the next cycle
     }
     Serial.printf("Deep sleep %s.\n", nextSleep ? "on" : "off");
+  }
+  if (nextWeak != weakCrankMv) {
+    if (!saveWeakCrank(nextWeak)) {
+      sendWebError(500, "Cannot save the weak crank level.");
+      return;
+    }
+    mqttStatePending = true;
   }
   if (nextType != batteryType || nextAh != batteryAh) {
     if (!saveBattery(nextType, nextAh)) {
