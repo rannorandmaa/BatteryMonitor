@@ -216,7 +216,8 @@ Tags like `v1.1.0-beta` become pre-releases, which boards ignore. Releases are b
 
 ```text
 src/main.cpp            firmware: sampling, logging, health, web server
-include/web_ui.h        the dashboard (HTML, CSS and JS in one PROGMEM string)
+include/web_ui.h        the dashboard (HTML, CSS and JS), gzipped into the firmware at build time
+tools/build_web_ui.py   build step: gzips the dashboard, fails if the image won't fit its partition
 include/github_roots.h  root certificates for updates (tools/make_github_roots.py)
 include/wifi_secrets.example.h  optional first-boot network settings
 tools/                  demo page and certificate generators
