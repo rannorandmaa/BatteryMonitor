@@ -47,6 +47,11 @@
 
   // ---- drives over the last 100 days; none in the last 30 h, so the battery reads as rested ----
   const dayZero = Math.floor(pageStart / DAY) * DAY;
+  // Typical Tallinn monthly air temperatures; a battery's crank dip deepens about 0.022 V per °C colder.
+  const TALLINN_C = [-4, -5, -1, 5, 11, 15, 18, 17, 12, 6, 1, -2];
+  const monthTemp = ms => TALLINN_C[new Date(ms).getMonth()];
+  const TEMP_SLOPE = -0.022, DROP_25 = 1.9;
+  const dropAt = temp => DROP_25 + TEMP_SLOPE * (temp - 25);
   const drives = [];
   for (let d = 100; d >= 1; d--) {
     const r = rng(dayZero / DAY - d);
@@ -55,9 +60,11 @@
     for (const h of hours) {
       const start = dayZero - d * DAY + (h + between(r, -1, 1.5)) * HOUR - 2 * HOUR;
       const length = between(r, 12, 55) * MIN;
+      const temp = monthTemp(start) + between(r, -3, 3);
+      const before = between(r, 12.52, 12.72);
       drives.push({
-        start, end: start + length,
-        before: between(r, 12.52, 12.72), min: between(r, 9.9, 10.4),
+        start, end: start + length, temp,
+        before, min: before - dropAt(temp) + between(r, -0.1, 0.1),
         belowMs: Math.round(between(r, 110, 180)) * 5, after: between(r, 14.82, 15.12),
         peak: between(r, 14.95, 15.15), captured: r() < 0.8
       });
@@ -122,7 +129,8 @@
             life_years: {agm: [5, 7], efb: [4, 6], flooded: [3, 5], lifepo4: [8, 10]}[settings.battery_type],
             state: 'rested', soc: charge,
             ah_to_full: settings.capacity_ah ? Math.round((100 - charge) / 100 * settings.capacity_ah) : null,
-            rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v};
+            rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v,
+            temp_sensor: true, temp_c: Number((monthTemp(Date.now()) + 0.6).toFixed(1)), air_temp_c: Number((monthTemp(Date.now()) - 0.4).toFixed(1))};
   }
   const elapsed = () => Math.floor((Date.now() - pageStart) / 1000);
 
@@ -157,10 +165,13 @@
     const v = restingVoltage(latestReadingTime());
     const t = todayStats();
     const round = (x, n) => x === null ? null : Number(x.toFixed(n));
+    // charging limits moved for the battery temperature, as chargeLimits() in main.cpp
+    const shift = profile().flat ? 0 : 0.018 * (25 - Math.min(40, Math.max(0, battery().temp_c)));
+    const limits = {low: profile().low + Math.min(0, shift), high: profile().high + shift};
     return {
       battery: battery(),
-      charging: {now: false, voltage_v: round(lastDrive.peak - 0.06, 2), peak_v: round(lastDrive.peak, 2), verdict: lastDrive.peak > profile().high ? 'high' : lastDrive.peak < profile().low ? 'low' : 'ok',
-                 low_v: profile().low, high_v: profile().high, since_s: Math.floor((now - parkedSince) / 1000), ripple_v: 0.09, noise_v: 0.06},
+      charging: {now: false, voltage_v: round(lastDrive.peak - 0.06, 2), peak_v: round(lastDrive.peak, 2), verdict: lastDrive.peak > limits.high ? 'high' : lastDrive.peak < limits.low ? 'low' : 'ok',
+                 low_v: round(limits.low, 2), high_v: round(limits.high, 2), since_s: Math.floor((now - parkedSince) / 1000), ripple_v: 0.09, noise_v: 0.06},
       drain: {v_per_day: 0.011, hours: Number(restedHours.toFixed(1)), points: Math.floor(restedHours * 33),
               collecting: true, previous_v_per_day: 0.013,
               days_to_warning: profile().flat ? null : Number(((v - settings.low_warn_v) / 0.011).toFixed(1)), ma: drainMa(0.011), elevated: false},
@@ -180,10 +191,12 @@
   // Cranking health: a reference like a healthy battery's first 20 starts, scored like the board does.
   function crankStats() {
     const k = {ref_starts: 20, ref_size: 20, ref_min: 5, ref_drop_v: 2.45, ref_below_ms: 720,
+               temp_slope_v_c: TEMP_SLOPE, ref_drop_25_v: DROP_25 + 0.03, temp_starts: 112, temp_span_c: 31,
                charging_v: settings.battery_type === 'lifepo4' ? 13.7 : 13.2, weak_v: settings.weak_crank_v};
+    const drop25 = x => x.before - x.min - TEMP_SLOPE * (x.temp - 25);
     const score = x => {
       const clamp = (v, max) => Math.min(max, Math.max(0, v));
-      let sc = 100 - clamp((x.before - x.min - 2.45) / 2.45 * 100, 40) - clamp((x.belowMs - 720) / 720 * 10, 20);
+      let sc = 100 - clamp((drop25(x) - k.ref_drop_25_v) / k.ref_drop_25_v * 100, 40) - clamp((x.belowMs - 720) / 720 * 10, 20);
       if (x.min < k.weak_v) sc = Math.min(sc, 35);
       return Math.round(Math.max(0, sc));
     };
@@ -195,18 +208,21 @@
     for (let back = 5; back >= 1; back--) {  // earlier months, before this demo's recent starts
       const d = new Date(Date.now() - back * 30 * DAY - 31 * DAY);
       const r = rng(back * 7919);
+      const temp = monthTemp(d.getTime()) + between(r, -1, 1), d25 = DROP_25 + between(r, -0.04, 0.04);
       byMonth.set(dateLocal(d.getTime()).slice(0, 7), {starts: Math.round(between(r, 18, 34)),
-        avg_drop_v: between(r, 2.36, 2.44), min_v: between(r, 9.95, 10.1), avg_score: Math.round(between(r, 94, 99))});
+        avg_drop_v: d25 + TEMP_SLOPE * (temp - 25), avg_temp_c: temp, avg_drop_25_v: d25,
+        min_v: 12.6 - d25 - TEMP_SLOPE * (temp - 25) - between(r, 0.15, 0.3), avg_score: Math.round(between(r, 94, 99))});
     }
     for (const x of captured) {
       const key = dateLocal(x.start).slice(0, 7);
-      const m = byMonth.get(key) || {starts: 0, drop: 0, min_v: 99, total: 0};
+      const m = byMonth.get(key) || {starts: 0, drop: 0, drop25: 0, temp: 0, min_v: 99, total: 0};
       if (m.avg_score !== undefined && m.drop === undefined) continue;
-      m.starts += 1; m.drop += x.before - x.min; m.min_v = Math.min(m.min_v, x.min); m.total += score(x);
+      m.starts += 1; m.drop += x.before - x.min; m.drop25 += drop25(x); m.temp += x.temp; m.min_v = Math.min(m.min_v, x.min); m.total += score(x);
       byMonth.set(key, m);
     }
     k.months = [...byMonth.entries()].sort().map(([month, m]) => m.drop === undefined ? {month, ...m}
-      : {month, starts: m.starts, avg_drop_v: m.drop / m.starts, min_v: m.min_v, avg_score: Math.round(m.total / m.starts)});
+      : {month, starts: m.starts, avg_drop_v: m.drop / m.starts, avg_temp_c: m.temp / m.starts, avg_drop_25_v: m.drop25 / m.starts,
+         min_v: m.min_v, avg_score: Math.round(m.total / m.starts)});
     return k;
   }
 
@@ -225,7 +241,7 @@
     const restSoh = Math.round(Math.max(0, Math.min(100, (restNow - end) / (12.80 - end) * 100)));
     return {score: Math.min(restSoh, 92), months: null, early: false, verdict: 'ok',
       rest: {soh: restSoh, baseline: 12.80, current: restNow, end, per_month: 0.002, months: null, year_on_year: true},
-      crank: {soh: 92, baseline: 2.45, current: 2.53, end: 3.43, per_month: 0.004, months: null, year_on_year: true},
+      crank: {soh: 92, baseline: 1.93, current: 1.96, end: 2.70, per_month: 0.002, months: null, year_on_year: true},
       history};
   }
 
@@ -247,9 +263,9 @@
 
   function startsCsv(limit) {
     const rows = recent.slice(-limit).map(x => x.captured
-      ? `${isoLocal(x.start)},captured,${x.before.toFixed(2)},${x.min.toFixed(2)},${x.belowMs},${x.after.toFixed(2)}`
-      : `${isoLocal(x.start)},inferred,${x.before.toFixed(2)},,,${x.after.toFixed(2)}`);
-    return ['timestamp_local,type,before_v,min_v,below_ms,after_v', ...rows].join('\n') + '\n';
+      ? `${isoLocal(x.start)},captured,${x.before.toFixed(2)},${x.min.toFixed(2)},${x.belowMs},${x.after.toFixed(2)},${x.temp.toFixed(1)}`
+      : `${isoLocal(x.start)},inferred,${x.before.toFixed(2)},,,${x.after.toFixed(2)},${x.temp.toFixed(1)}`);
+    return ['timestamp_local,type,before_v,min_v,below_ms,after_v,battery_temp_c', ...rows].join('\n') + '\n';
   }
 
   function dailyCsv(days) {

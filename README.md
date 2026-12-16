@@ -16,7 +16,14 @@ ESP32-C3 firmware that watches a 12 V car battery and shows the results on a pho
 - **Drives.** Each charging period is logged as a drive (`trips.csv`): start, duration, highest and average charging voltage, and the resting voltage before it. The board stays awake while the engine runs (up to 3 h), so durations are accurate. A weekly summary warns when most drives are under 10 min and none reach 30 min, which usually means the battery is not getting recharged.
 - **After parking.** Hourly average voltage for 48 h after each drive. It shows when the voltage levelled off and how fast it fell 3 to 8 h after parking. Faster than 8 mV/h suggests something kept the car awake. Cold nights also lower the voltage, so treat a single warning as a hint. Each parked period of 3 h or more is logged to `park.csv` (start, length, when it levelled off, the 3-8 h fall, asleep or awake, and the first 24 hourly averages); the Health tab lists them and draws the last 3 in grey behind the current one, so a change, such as after fitting an accessory, stands out.
 - **Charging system check.** Shows the alternator voltage on the last drive, flags undercharging and overcharging from the highest reading of each drive (AGM 13.6 to 15.5 V, EFB 13.6 to 15.3 V, flooded 13.5 to 15.2 V, lithium 13.9 to 14.8 V; smart charging such as an Audi SQ7's runs at about 15.1 V in the cold), and gives an experimental ripple estimate.
-- **Alerts.** Four problem sensors for Home Assistant, each with a reason a notification can show: low voltage (3 readings in a row below the warning level), weak crank (a captured start dipping below the weak-crank level, 8.8 V by default), parked drain (the car not going to sleep after parking, or drain twice the last parked period) and charging fault (a drive peak outside the normal range). Active alerts are also listed on the Overview tab.
+- **Alerts.** Four problem sensors for Home Assistant, each with a reason a notification can show: low voltage (3 readings in a row below the warning level), weak crank (a captured start dipping below the weak-crank level, 8.8 V by default), parked drain (the car not going to sleep after parking, or drain twice the last parked period) and charging fault (a drive peak outside the normal range, or a lithium battery charging below 0 °C). Active alerts are also listed on the Overview tab.
+- **Temperature correction (optional BME680).** With a BME680 sensor (for example the Pimoroni breakout) in the air near the battery, the board reads the air temperature with every reading and estimates the battery's own temperature by smoothing it over about 2 h, since a battery follows the air around it slowly. With it:
+  - lead-acid resting voltages are read as at 25 °C (open-circuit voltage changes about 0.23 mV/°C per cell, 1.4 mV/°C for 12 V), for the state of charge, the parked drain fit and the full-charge rest history, so a cold night no longer looks like drain or ageing;
+  - the charging limits move with temperature (about 18 mV/°C for 12 V lead-acid between 0 and 40 °C): the upper limit rises in the cold, as smart alternators charge higher, and both fall in the heat;
+  - crank dips are compared at 25 °C once the board has learned this battery's own dip-against-temperature slope (after 10 captured starts spanning at least 10 °C), in the scores, the monthly trend and the state of health;
+  - a lithium battery charging below 0 °C raises the charging alert, as that damages LiFePO4 cells.
+
+  Each start's battery temperature is logged in `starts.csv`. Home Assistant gets **Battery temperature (estimate)** and **Air temperature** sensors. Without a sensor everything works as before, uncorrected.
 - **Daily summaries.** One row per day in `daily.csv`: min, max, average, lowest rested voltage, number of readings and number of starts.
 - **Live view.** Min, max and average for every 5 ms, drawn as a chart over 5 s to 10 min. Use it to see cranking dips and load spikes. The board stays awake while the Live tab is open.
 - **Settings in the browser.** Battery type and capacity, sleep and awake times, the reading interval, the low-voltage warning, the crank threshold, calibration against a multimeter, clock setting, clearing the logs and formatting the flash.
@@ -30,6 +37,7 @@ ESP32-C3 firmware that watches a 12 V car battery and shows the results on a pho
 - ESP32-C3 Super Mini (4 MB flash, native USB). PlatformIO builds for the compatible `esp32-c3-devkitm-1` target.
 - A 100 kΩ / 10 kΩ voltage divider (1% resistors) into **GPIO0 / ADC1_CH0**, plus a 100 nF capacitor from GPIO0 to GND.
 - The status LED is on GPIO8 (active-low).
+- Optional: a BME680 temperature sensor on I2C, **SDA GPIO6, SCL GPIO7**, powered from 3V3 (address 0x76 or 0x77, found automatically). Mount it near the battery, out of the sun and away from the engine and the board itself. Only the temperature is used; the gas heater stays off so it doesn't warm the sensor.
 - Power the board from a USB power bank that stays on at low current. Do not power it from the divider.
 
 ```text
@@ -99,7 +107,7 @@ All timestamps are in Europe/Tallinn local time with an explicit UTC offset (`+0
 | File | Columns |
 | --- | --- |
 | `voltages.csv` (plus `voltages.1.csv` after rotation) | `timestamp_local,voltage_v` |
-| `starts.csv` | `timestamp_local,type,before_v,min_v,below_ms,after_v` |
+| `starts.csv` | `timestamp_local,type,before_v,min_v,below_ms,after_v,battery_temp_c` (temperature empty without a sensor; files from before 1.10 get the column added, empty) |
 | `trips.csv` | `timestamp_local,type,minutes,peak_v,avg_v,before_v` (type is `drive`, or `charger` for charging over 4 h) |
 | `daily.csv` | `date,min_v,max_v,avg_v,rested_min_v,readings,starts` |
 | `park.csv` | `parked_local,parked_h,settled_h,early_mv_h,verdict,start_v,lowest_v,hourly_v` (`hourly_v`: the first 24 hourly averages, `;`-separated) |
@@ -196,10 +204,10 @@ Tags like `v1.1.0-beta` become pre-releases, which boards ignore. Releases are b
 
 - **The clock is approximate.** There is no battery-backed RTC. After power loss, time resumes from the last checkpoint, so the time the board was unpowered is missing from the log.
 - **Starts are only captured while the board is awake.** A start during deep sleep becomes an *inferred* row without crank data.
-- **State of charge and the mA estimate come from voltage only.** The tables are for about 25 °C, so cold weather reads lower, and the board does not measure current. Lithium (LiFePO4) voltage hardly changes between about 20 and 90% charge, so its state of charge is rough and its drain is not turned into mA or days left.
+- **State of charge and the mA estimate come from voltage only.** The board does not measure current. The tables are for 25 °C; without a temperature sensor cold weather reads lower. The battery temperature is an estimate from the air near it, so a battery warmed by a long drive reads a few degrees off for a while. Lithium (LiFePO4) voltage hardly changes between about 20 and 90% charge, so its state of charge is rough and its drain is not turned into mA or days left.
 - **Small batteries: mind the board's own draw.** With the default timing (awake 60 s of every 11 min) the board uses very roughly 8 mA on average, about 0.2 Ah a day. That is little for a car battery but about 5% a day of a 4 Ah motorcycle battery. On a motorcycle, power the board from a power bank, or keep deep sleep on and use long sleeps and short awake times (for example 60 min and 20 s).
 - **The ripple estimate is experimental.**
-- **Cranking scores are not temperature-corrected.** There is no temperature sensor, and cold mornings deepen dips, so compare the same months year to year.
+- **Cranking scores are temperature-corrected only with a sensor,** and only once the slope is learned. Without one, cold mornings deepen dips, so compare the same months year to year. Starts logged before the sensor was fitted have no temperature and stay uncorrected.
 - **Security is the Wi-Fi password.** Anyone who has it can read the logs, change the settings, erase the flash and install firmware from a file. Change the default password.
 - **A bad release can stop a board.** There is no automatic rollback. If an update fails to start, flash `firmware-full.bin` over USB.
 - **Watch the power bank.** Some power banks switch off at deep sleep currents. Check that yours stays on through several sleep cycles.

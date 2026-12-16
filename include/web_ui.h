@@ -289,6 +289,7 @@ footer.container { padding-block: 0; }
 <dl class="facts">
 <div><dt>Monitoring status</dt><dd id="phase" class="fact">Waiting for status</dd><dd class="meta"><span id="sleep">Sleep: --</span><br><span id="next-reading">Next check: --</span></dd></div>
 <div><dt>Board clock, Europe/Tallinn</dt><dd id="clock" class="fact measured">--</dd><dd class="meta">EET / EEST, automatic daylight saving</dd></div>
+<div><dt>Battery temperature</dt><dd id="temp" class="fact">--</dd><dd id="temp-note" class="meta">--</dd></div>
 <div><dt>Storage and uptime</dt><dd id="storage" class="fact">--</dd><dd id="uptime" class="meta">--</dd></div>
 </dl>
 </section>
@@ -462,7 +463,7 @@ footer.container { padding-block: 0; }
 <div class="log-scroll" id="soh-history-wrap" hidden>
 <table class="table-num"><thead><tr><th scope="col">Month</th><th scope="col">Rest after charge</th><th scope="col">Parked drain</th></tr></thead><tbody id="soh-history"></tbody></table>
 </div>
-<p class="meta">Two signs of ageing, each 100% when new and 0% at the end of its life: the resting voltage 2 h after a drive of 20 min or more (end: 70% charge), and the depth of crank dips (end: 40% deeper than the first 20 starts). Health is the weaker of the two; the forecast follows its monthly trend, compared with the same month a year earlier once there is one.</p>
+<p class="meta">Two signs of ageing, each 100% when new and 0% at the end of its life: the resting voltage 2 h after a drive of 20 min or more (end: 70% charge), and the depth of crank dips (end: 40% deeper than the first 20 starts). Health is the weaker of the two; the forecast follows its monthly trend, compared with the same month a year earlier once there is one. With a temperature sensor both are compared as at 25 °C, so winter looks less like ageing.</p>
 </section>
 <section class="card" aria-labelledby="crank-title">
 <h3 id="crank-title">Cranking health</h3>
@@ -470,10 +471,11 @@ footer.container { padding-block: 0; }
 <p id="crank-age"></p>
 <p id="crank-note">Loading</p>
 <p id="crank-trend"></p>
+<p id="crank-temp" class="meta"></p>
 <div class="log-scroll" id="crank-months-wrap" hidden>
-<table class="table-num"><thead><tr><th scope="col">Month</th><th scope="col">Starts</th><th scope="col">Avg dip</th><th scope="col">Lowest</th><th scope="col">Score</th></tr></thead><tbody id="crank-months"></tbody></table>
+<table class="table-num"><thead><tr><th scope="col">Month</th><th scope="col">Starts</th><th scope="col">Avg dip</th><th scope="col">Temp</th><th scope="col">Lowest</th><th scope="col">Score</th></tr></thead><tbody id="crank-months"></tbody></table>
 </div>
-<p class="meta">Each captured start is scored 0 to 100 against this battery's first 20: how deep and how long the voltage dipped and how fast it came back. Cold weather deepens dips, so compare the same months year to year.</p>
+<p class="meta">Each captured start is scored 0 to 100 against this battery's first 20: how deep and how long the voltage dipped and how fast it came back. Cold weather deepens dips; with a temperature sensor the board learns by how much and corrects for it, otherwise compare the same months year to year.</p>
 </section>
 </div>
 <p id="health-error" class="message error" role="status"></p>
@@ -488,7 +490,7 @@ footer.container { padding-block: 0; }
 <figcaption id="starts-caption" class="meta">Each bar: voltage before the start down to the lowest while cranking · dashed: crank threshold and the weak crank alert level</figcaption>
 </figure>
 <div class="log-scroll">
-<table class="table-num"><thead><tr><th scope="col">Date and time</th><th scope="col">Before<span class="narrow-only">&nbsp;V</span></th><th scope="col">Lowest<span class="narrow-only">&nbsp;V</span></th><th scope="col">Below<span class="wide-only"> threshold</span><span class="narrow-only">&nbsp;s</span></th><th scope="col">After<span class="wide-only"> 6 s</span><span class="narrow-only">&nbsp;V</span></th><th scope="col">Score</th></tr></thead><tbody id="starts"></tbody></table>
+<table class="table-num"><thead><tr><th scope="col">Date and time</th><th scope="col">Before<span class="narrow-only">&nbsp;V</span></th><th scope="col">Lowest<span class="narrow-only">&nbsp;V</span></th><th scope="col">Below<span class="wide-only"> threshold</span><span class="narrow-only">&nbsp;s</span></th><th scope="col">After<span class="wide-only"> 6 s</span><span class="narrow-only">&nbsp;V</span></th><th scope="col">Temp<span class="narrow-only">&nbsp;°C</span></th><th scope="col">Score</th></tr></thead><tbody id="starts"></tbody></table>
 <p id="starts-empty" class="meta">Loading starts…</p>
 </div>
 <p id="starts-error" class="message error" role="status"></p>
@@ -693,6 +695,11 @@ async function refreshStatus() {
     const sleepText = `${Math.round((status.sleep_s || 600) / 60)} min`;
     byId('sleep-note').textContent = deepSleep ? sleepNotes.on(sleepText) : sleepNotes.off(sleepText);
     byId('battery-state').textContent = batteryStateText(status.battery);
+    const bt = status.battery || {};
+    byId('temp').textContent = bt.temp_c === null || bt.temp_c === undefined ? '--' : `About ${bt.temp_c.toFixed(0)} °C`;
+    byId('temp-note').textContent = bt.temp_sensor
+      ? `Air ${bt.air_temp_c === null ? '--' : `${bt.air_temp_c.toFixed(1)} °C`}; the battery follows it over about 2 h`
+      : 'No BME680 sensor found (SDA GPIO 6, SCL GPIO 7); readings are not temperature-corrected';
     byId('low-warning').textContent = status.alerts ? status.alerts.join(' · ')
       : status.battery && status.battery.low_warning
       ? `Below the ${status.battery.low_warn_v.toFixed(2)} V warning level. Charge the battery soon.` : '';
@@ -1212,7 +1219,7 @@ function renderHealth() {
   }
   byId('soc-meta').textContent = b.type === 'lifepo4'
     ? `Rough guide for a lithium (LiFePO4) battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''}: its voltage hardly changes between about 20 and 90% charge, so trust the low end most.`
-    : `Guide values for ${b.type === 'flooded' ? 'a standard flooded' : `an ${b.type_label}`} battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''} at about 25 °C. Cold weather reads a little lower.`;
+    : `Guide values for ${b.type === 'flooded' ? 'a standard flooded' : `an ${b.type_label}`} battery${b.capacity_ah ? ` of ${b.capacity_ah} Ah` : ''} at 25 °C. ${b.temp_c !== null && b.temp_c !== undefined ? `The voltage is corrected from the battery's estimated ${b.temp_c.toFixed(0)} °C.` : 'Cold weather reads a little lower; a temperature sensor corrects this.'}`;
   // drain
   const d = h.drain;
   if (d.v_per_day !== null) {
@@ -1246,9 +1253,9 @@ function renderHealth() {
     byId('charge-label').textContent = c.now ? 'Engine running now'
       : c.since_s !== null ? `Last drive, ${duration(c.since_s)} ago` : 'Last drive';
     setText('charge-note', peak + {
-      ok: `Normal charging voltage (highest reading ${c.low_v.toFixed(1)} to ${c.high_v.toFixed(1)} V; cold weather raises it).`,
-      low: `Low. The charging system never reached ${c.low_v.toFixed(1)} V; it may not be charging fully.`,
-      high: `High. Above ${c.high_v.toFixed(1)} V a regulator fault can overcharge and damage the battery.`
+      ok: `Normal charging voltage (highest reading ${c.low_v.toFixed(2)} to ${c.high_v.toFixed(2)} V${b.temp_c !== null && b.temp_c !== undefined && b.type !== 'lifepo4' ? ` at ${b.temp_c.toFixed(0)} °C` : '; cold weather raises it'}).`,
+      low: `Low. The charging system never reached ${c.low_v.toFixed(2)} V; it may not be charging fully.`,
+      high: `High. Above ${c.high_v.toFixed(2)} V a regulator fault can overcharge and damage the battery.`
     }[c.verdict], c.verdict === 'ok' ? '' : 'bad');
   } else {
     setText('charge-value', '--');
@@ -1344,9 +1351,12 @@ function drawParked() {
 function crankScore(st, k) {
   if (!k || k.ref_starts < k.ref_min || st.before === null || st.min === null) return null;
   const clamp = (x, max) => Math.min(max, Math.max(0, x));
-  const refDrop = Math.max(0.3, k.ref_drop_v), refBelow = Math.max(200, k.ref_below_ms);
+  // dips compared at 25 °C once this battery's temperature slope is known
+  const adjust = k.temp_slope_v_c !== null && k.temp_slope_v_c !== undefined && st.temp !== null && st.temp !== undefined;
+  const refDrop = Math.max(0.3, adjust ? k.ref_drop_25_v : k.ref_drop_v), refBelow = Math.max(200, k.ref_below_ms);
+  const drop = st.before - st.min - (adjust ? k.temp_slope_v_c * (st.temp - 25) : 0);
   let score = 100;
-  score -= clamp((st.before - st.min - refDrop) / refDrop * 100, 40);
+  score -= clamp((drop - refDrop) / refDrop * 100, 40);
   score -= clamp(((st.below ?? 0) - refBelow) / refBelow * 10, 20);
   if (st.after !== null && st.after < k.charging_v) score -= clamp((st.before - st.after - 0.1) * 50, 20);
   if (st.min < k.weak_v) score = Math.min(score, 35);
@@ -1379,19 +1389,25 @@ function renderCrank(k) {
   if (k.grade) {
     const [label, tone] = CRANK_GRADES[k.grade];
     setText('crank-value', `${label} · ${k.score}`, tone);
-    setText('crank-note', `Median of the last 5 scored starts. Reference: a ${k.ref_drop_v.toFixed(2)} V dip for ${(k.ref_below_ms / 1000).toFixed(1)} s${k.ref_starts < k.ref_size ? `, still learning (${k.ref_starts} of ${k.ref_size} starts)` : ''}.`,
+    setText('crank-note', `Median of the last 5 scored starts. Reference: a ${k.ref_drop_v.toFixed(2)} V dip${k.ref_drop_25_v !== null && k.ref_drop_25_v !== undefined ? ` (${k.ref_drop_25_v.toFixed(2)} V at 25 °C)` : ''} for ${(k.ref_below_ms / 1000).toFixed(1)} s${k.ref_starts < k.ref_size ? `, still learning (${k.ref_starts} of ${k.ref_size} starts)` : ''}.`,
       k.grade === 'replace' ? 'bad' : '');
   } else {
     setText('crank-value', 'Learning');
     setText('crank-note', `Scores start after ${k.ref_min} captured starts; ${k.ref_starts} so far.`);
   }
-  const months = k.months.filter(m => m.starts >= 3);
+  const slope = k.temp_slope_v_c;
+  setText('crank-temp', slope !== null && slope !== undefined
+    ? `Corrected for temperature: this battery's dips deepen about ${(-slope * 10).toFixed(2)} V for every 10 °C colder, learned from ${k.temp_starts} starts. Scores and trends compare dips as at 25 °C.`
+    : k.temp_starts ? `Temperature correction starts after 10 starts with a battery temperature spanning 10 °C; ${k.temp_starts} so far, spanning ${k.temp_span_c} °C.` : '');
+  const adjusted = slope !== null && slope !== undefined;
+  const months = k.months.filter(m => m.starts >= 3 && (!adjusted || m.avg_drop_25_v !== null));
   let trend = '';
   if (months.length >= 2) {
     const first = months[0], last = months[months.length - 1];
-    const diff = last.avg_drop_v - first.avg_drop_v;
-    trend = Math.abs(diff) < 0.15 ? `Dips are about as deep as in ${monthName(first.month)}.`
-      : `Dips are ${Math.abs(diff).toFixed(2)} V ${diff > 0 ? 'deeper' : 'shallower'} than in ${monthName(first.month)}${diff > 0 ? '. If the weather was similar, the battery is ageing.' : '.'}`;
+    const dip = m => adjusted ? m.avg_drop_25_v : m.avg_drop_v;
+    const diff = dip(last) - dip(first);
+    trend = Math.abs(diff) < 0.15 ? `Dips are about as deep as in ${monthName(first.month)}${adjusted ? ' at the same temperature' : ''}.`
+      : `Dips are ${Math.abs(diff).toFixed(2)} V ${diff > 0 ? 'deeper' : 'shallower'} than in ${monthName(first.month)}${adjusted ? ' at the same temperature' : ''}${diff > 0 ? (adjusted ? '. The battery is ageing.' : '. If the weather was similar, the battery is ageing.') : '.'}`;
     setText('crank-trend', trend, diff >= 0.3 ? 'caution' : '');
   } else {
     setText('crank-trend', 'A trend appears once two months have at least 3 captured starts each.');
@@ -1399,7 +1415,7 @@ function renderCrank(k) {
   const body = document.createDocumentFragment();
   for (const m of k.months.slice().reverse()) {
     const tr = document.createElement('tr');
-    for (const text of [monthName(m.month), m.starts, `${m.avg_drop_v.toFixed(2)} V`, `${m.min_v.toFixed(2)} V`, m.avg_score ?? '--']) {
+    for (const text of [monthName(m.month), m.starts, `${m.avg_drop_v.toFixed(2)} V`, m.avg_temp_c === null || m.avg_temp_c === undefined ? '--' : `${m.avg_temp_c.toFixed(0)} °C`, `${m.min_v.toFixed(2)} V`, m.avg_score ?? '--']) {
       const td = document.createElement('td');
       td.textContent = text;
       tr.append(td);
@@ -1419,6 +1435,7 @@ function renderStartsTable() {
       start.min === null ? ['not captured', ''] : [start.min.toFixed(2), 'V'],
       start.below === null ? ['--', ''] : [(start.below / 1000).toFixed(2), 's'],
       start.after === null ? ['--', ''] : [start.after.toFixed(2), 'V'],
+      start.temp === null ? ['--', ''] : [start.temp.toFixed(0), '°C'],
       [crankScore(start, healthData.health && healthData.health.crank) ?? '--', '']];
     cells.forEach(([text, unit], i) => {
       const td = document.createElement('td');
@@ -1431,7 +1448,7 @@ function renderStartsTable() {
       }
       if (i === 2 && start.min === null) td.className = 'muted';
       if (i === 2 && start.min !== null && start.min < weakCrankV()) td.className = 'bad';
-      if (i === 5 && typeof text === 'number') td.className = text >= 70 ? '' : text >= 40 ? 'caution' : 'bad';
+      if (i === 6 && typeof text === 'number') td.className = text >= 70 ? '' : text >= 40 ? 'caution' : 'bad';
       tr.append(td);
     });
     fragment.append(tr);
@@ -1456,7 +1473,7 @@ function renderSoh(h) {
   setText('soh-rest', r.soh === null ? 'Rest after a full charge: no full-charge rests recorded yet.'
     : `Rest after a full charge: ${r.current.toFixed(2)} V (new ${r.baseline.toFixed(2)} V, end ${r.end.toFixed(2)} V) · ${r.soh}%`, r.soh !== null && r.soh < 30 ? 'bad' : '');
   setText('soh-crank', c.soh === null ? 'Crank dips: waiting for months with 3 or more captured starts.'
-    : `Crank dips: ${c.current.toFixed(2)} V deep (new ${c.baseline.toFixed(2)} V, end ${c.end.toFixed(2)} V) · ${c.soh}%`, c.soh !== null && c.soh < 30 ? 'bad' : '');
+    : `Crank dips${healthData.health.crank && healthData.health.crank.temp_slope_v_c !== null && healthData.health.crank.temp_slope_v_c !== undefined ? ' as at 25 °C' : ''}: ${c.current.toFixed(2)} V deep (new ${c.baseline.toFixed(2)} V, end ${c.end.toFixed(2)} V) · ${c.soh}%`, c.soh !== null && c.soh < 30 ? 'bad' : '');
   const body = document.createDocumentFragment();
   for (const m of h.history.slice().reverse()) {
     const tr = document.createElement('tr');
@@ -1484,8 +1501,8 @@ async function refreshHealth() {
 }
 async function refreshHealthLogs() {
   try {
-    const rows = parseCsv(await request('/api/starts'), 'timestamp_local,type,before_v,min_v,below_ms,after_v');
-    healthData.starts = rows.map(f => ({date: new Date(f[0]), type: f[1], before: num(f[2]), min: num(f[3]), below: num(f[4]), after: num(f[5])}));
+    const rows = parseCsv(await request('/api/starts'), 'timestamp_local,type,before_v,min_v,below_ms,after_v,battery_temp_c');
+    healthData.starts = rows.map(f => ({date: new Date(f[0]), type: f[1], before: num(f[2]), min: num(f[3]), below: num(f[4]), after: num(f[5]), temp: num(f[6])}));
     renderStartsTable();
     byId('starts-empty').hidden = healthData.starts.length > 0;
     byId('starts-empty').textContent = 'No engine starts recorded yet.';

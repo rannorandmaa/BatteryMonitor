@@ -7,6 +7,7 @@
 #include <HTTPUpdate.h>
 #include <ESPmDNS.h>
 #include <Update.h>
+#include <Wire.h>
 #include <PubSubClient.h>
 #include "web_ui.h"
 #include "github_roots.h"
@@ -201,7 +202,8 @@ constexpr char OLD_CSV_VFS_PATH[] = "/littlefs/voltages.1.csv";
 constexpr char CSV_HEADER[] = "timestamp_local,voltage_v\n";
 constexpr char STARTS_PATH[] = "/starts.csv";
 constexpr char STARTS_VFS_PATH[] = "/littlefs/starts.csv";
-constexpr char STARTS_HEADER[] = "timestamp_local,type,before_v,min_v,below_ms,after_v\n";
+constexpr char STARTS_HEADER[] = "timestamp_local,type,before_v,min_v,below_ms,after_v,battery_temp_c\n";
+constexpr char STARTS_HEADER_V1[] = "timestamp_local,type,before_v,min_v,below_ms,after_v\n";  // before 1.10
 constexpr char DAILY_PATH[] = "/daily.csv";
 constexpr char DAILY_VFS_PATH[] = "/littlefs/daily.csv";
 constexpr char DAILY_HEADER[] = "date,min_v,max_v,avg_v,rested_min_v,readings,starts\n";
@@ -1184,9 +1186,153 @@ bool isRested(time_t now) {
          (health.lastChargeEpoch == 0 || now - health.lastChargeEpoch >= REST_SECONDS);
 }
 
-// Resting voltage to charge for the chosen battery type, at about 25 °C.
+// ---- temperature: optional BME680 (e.g. Pimoroni breakout) on I2C, SDA GPIO 6, SCL GPIO 7 ----
+// The sensor sits in the air near the battery. A battery follows the air around it over hours, so
+// its temperature is estimated by smoothing the air reading with a 2 h time constant. It is used to
+// read lead-acid resting voltages as at 25 °C (open-circuit voltage rises about 0.23 mV/°C per
+// cell), to move the charging limits (chargers lower the voltage about 3 mV/°C per cell as the
+// battery warms), to adjust crank dips, which deepen in the cold, and to warn against charging
+// lithium below 0 °C. Without a sensor everything works as before, uncorrected.
+constexpr int I2C_SDA_PIN = 6;
+constexpr int I2C_SCL_PIN = 7;
+constexpr float BATTERY_TEMP_TAU_S = 7200;
+constexpr float OCV_V_PER_C = 0.0014f;    // 12 V lead-acid: 6 cells x 0.23 mV
+constexpr float CHARGE_V_PER_C = 0.018f;  // 12 V lead-acid: 6 cells x 3 mV
+uint8_t bmeAddress = 0;                   // 0x76 or 0x77; 0 = not found
+uint16_t bmeT1 = 0;
+int16_t bmeT2 = 0;
+int8_t bmeT3 = 0;
+float airTempC = NAN;
+RTC_DATA_ATTR float batteryTempC = NAN;   // estimate, kept through deep sleep
+RTC_DATA_ATTR int64_t batteryTempEpoch = 0;
+RTC_DATA_ATTR uint8_t tempFailures = 0;
+
+bool bmeWrite(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(bmeAddress);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool bmeRead(uint8_t reg, uint8_t *data, uint8_t n) {
+  Wire.beginTransmission(bmeAddress);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(bmeAddress, n) != n) {
+    return false;
+  }
+  for (uint8_t i = 0; i < n; ++i) {
+    data[i] = Wire.read();
+  }
+  return true;
+}
+
+// Looks for the sensor and reads its temperature calibration.
+bool bmeFind() {
+  static bool wireStarted = false;
+  if (!wireStarted) {
+    wireStarted = Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
+  }
+  for (uint8_t address : {0x76, 0x77}) {
+    bmeAddress = address;
+    uint8_t id = 0, t1[2], t23[3];
+    if (bmeRead(0xD0, &id, 1) && id == 0x61 && bmeWrite(0xE0, 0xB6)) {  // chip id, soft reset
+      delay(10);
+      if (bmeRead(0xE9, t1, 2) && bmeRead(0x8A, t23, 3)) {
+        bmeT1 = static_cast<uint16_t>(t1[0] | t1[1] << 8);
+        bmeT2 = static_cast<int16_t>(t23[0] | t23[1] << 8);
+        bmeT3 = static_cast<int8_t>(t23[2]);
+        return bmeWrite(0x71, 0x00) && bmeWrite(0x72, 0x00);  // gas heater and humidity off
+      }
+    }
+  }
+  bmeAddress = 0;
+  return false;
+}
+
+// One forced-mode temperature reading (Bosch's float compensation).
+bool bmeMeasure(float &celsius) {
+  uint8_t status = 0, raw[3];
+  if (!bmeWrite(0x74, 0x41)) {  // temperature x2, pressure off, forced mode
+    return false;
+  }
+  for (uint8_t i = 0; i < 20 && !(status & 0x80); ++i) {
+    delay(5);
+    if (!bmeRead(0x1D, &status, 1)) {
+      return false;
+    }
+  }
+  if (!(status & 0x80) || !bmeRead(0x22, raw, 3)) {
+    return false;
+  }
+  const float adc = static_cast<float>(static_cast<uint32_t>(raw[0]) << 12 | raw[1] << 4 | raw[2] >> 4);
+  const float d = adc / 131072.0f - bmeT1 / 8192.0f;
+  celsius = ((adc / 16384.0f - bmeT1 / 1024.0f) * bmeT2 + d * d * bmeT3 * 16.0f) / 5120.0f;
+  return celsius > -40 && celsius < 85;
+}
+
+// Called with every reading. Looks for a missing sensor at most every 10 minutes.
+void readTemperature() {
+  static bool probed = false;
+  static uint32_t probeMs = 0;
+  if (bmeAddress == 0 && (!probed || millis() - probeMs >= 600000)) {
+    probed = true;
+    probeMs = millis();
+    if (bmeFind()) {
+      Serial.printf("BME680 temperature sensor found at 0x%02X.\n", bmeAddress);
+    }
+  }
+  float celsius = NAN;
+  if (bmeAddress == 0 || !bmeMeasure(celsius)) {
+    if (bmeAddress) {
+      Serial.println("ERROR: Cannot read the BME680; looking for it again.");
+      bmeAddress = 0;
+    }
+    airTempC = NAN;
+    if (tempFailures < 5 && ++tempFailures >= 5) {
+      batteryTempC = NAN;  // sensor gone: stop correcting
+    }
+    return;
+  }
+  tempFailures = 0;
+  airTempC = celsius;
+  const int64_t now = time(nullptr);
+  const int64_t dt = now - batteryTempEpoch;
+  if (std::isnan(batteryTempC) || dt < 0 || dt > 6 * 3600) {
+    batteryTempC = celsius;  // first reading, or the clock jumped
+  } else {
+    batteryTempC += (celsius - batteryTempC) * (1 - expf(-dt / BATTERY_TEMP_TAU_S));
+  }
+  batteryTempEpoch = now;
+}
+
+float clampf(float x, float lo, float hi) { return std::min(hi, std::max(lo, x)); }
+
+// A lead-acid resting voltage as it would read at 25 °C; unchanged without a temperature or for lithium.
+float restAt25(float voltage) {
+  if (std::isnan(batteryTempC) || batteryProfile().flat) {
+    return voltage;
+  }
+  return voltage + OCV_V_PER_C * (25 - clampf(batteryTempC, -30, 50));
+}
+
+// Charging limits for the battery temperature (lead-acid, moved from 0 to 40 °C). Only the moves that
+// avoid false alarms are made: the upper limit rises in the cold, and both fall in the heat.
+void chargeLimits(float &low, float &high) {
+  const BatteryProfile &profile = batteryProfile();
+  low = profile.chargeLow;
+  high = profile.chargeHigh;
+  if (std::isnan(batteryTempC) || profile.flat) {
+    return;
+  }
+  const float shift = CHARGE_V_PER_C * (25 - clampf(batteryTempC, 0, 40));  // positive when cold
+  high += shift;
+  low += std::min(0.0f, shift);
+}
+
+// Resting voltage to charge for the chosen battery type, at 25 °C (corrected with a temperature).
 float stateOfCharge(float voltage) {
   const float *table = batteryProfile().restV;
+  voltage = restAt25(voltage);
   if (voltage <= table[0]) {
     return 0;
   }
@@ -1279,7 +1425,8 @@ constexpr uint8_t CRANK_REF_STARTS = 20;
 constexpr uint8_t CRANK_MIN_REF = 5;      // starts needed before scoring
 constexpr uint8_t CRANK_RECENT = 5;       // scores in the verdict
 constexpr uint8_t CRANK_MONTHS = 12;
-constexpr uint32_t CRANK_MAGIC = 0xC4A4C001;
+constexpr uint32_t CRANK_MAGIC = 0xC4A4C002;
+constexpr int8_t NO_TEMP = -128;
 struct CrankMonth {
   uint16_t ym;         // year * 12 + month (0-11); 0 = unused
   uint16_t starts;
@@ -1287,6 +1434,8 @@ struct CrankMonth {
   float sumDrop;       // before - lowest, V
   float sumScore;
   float minV;
+  uint16_t temps;      // starts with a battery temperature
+  float sumTemp;
 };
 struct CrankStats {
   uint32_t magic;
@@ -1296,7 +1445,12 @@ struct CrankStats {
   int8_t recent[CRANK_RECENT];
   float refDrop[CRANK_REF_STARTS];
   uint16_t refBelowMs[CRANK_REF_STARTS];
+  int8_t refTemp[CRANK_REF_STARTS];  // °C, NO_TEMP if unknown
   CrankMonth months[CRANK_MONTHS];  // oldest first
+  // least-squares sums of dip depth (V) against battery temperature (°C), over all starts with one
+  uint16_t tempN;
+  int8_t tempMin, tempMax;
+  double sumT, sumD, sumTT, sumTD;
 };
 CrankStats crank{};
 
@@ -1315,15 +1469,45 @@ float medianOf(const T *values, uint8_t n) {
 float crankRefDrop() { return medianOf(crank.refDrop, crank.refCount); }
 float crankRefBelowMs() { return medianOf(crank.refBelowMs, crank.refCount); }
 
-// 0-100, or -1 while the reference is still being learned.
-int crankScore(float before, float min, uint32_t belowMs, float after) {
+// This battery's own change of dip depth with temperature, V per °C (negative: deeper in the cold),
+// learned once 10 starts with a temperature span at least 10 °C; NAN until then.
+float crankTempSlope() {
+  const double n = crank.tempN;
+  const double d = n * crank.sumTT - crank.sumT * crank.sumT;
+  if (crank.tempN < 10 || crank.tempMax - crank.tempMin < 10 || d <= 0) {
+    return NAN;
+  }
+  return clampf(static_cast<float>((n * crank.sumTD - crank.sumT * crank.sumD) / d), -0.05f, 0);
+}
+
+// A dip depth as it would be at 25 °C; unchanged without a slope or a temperature.
+float dropAt25(float drop, float tempC, float slope) {
+  return std::isnan(slope) || std::isnan(tempC) ? drop : drop - slope * (tempC - 25);
+}
+
+// Reference dip adjusted to 25 °C.
+float crankRefDrop25() {
+  const float slope = crankTempSlope();
+  float drops[CRANK_REF_STARTS];
+  for (uint8_t i = 0; i < crank.refCount; ++i) {
+    drops[i] = dropAt25(crank.refDrop[i], crank.refTemp[i] == NO_TEMP ? NAN : crank.refTemp[i], slope);
+  }
+  return medianOf(drops, crank.refCount);
+}
+
+// 0-100, or -1 while the reference is still being learned. Dips are compared at 25 °C once the
+// temperature slope is known and the start has a temperature.
+int crankScore(float before, float min, uint32_t belowMs, float after, float tempC) {
   if (crank.refCount < CRANK_MIN_REF || std::isnan(before) || std::isnan(min)) {
     return -1;
   }
-  const float refDrop = std::max(0.3f, crankRefDrop());
+  const float slope = crankTempSlope();
+  const bool adjust = !std::isnan(slope) && !std::isnan(tempC);
+  const float refDrop = std::max(0.3f, adjust ? crankRefDrop25() : crankRefDrop());
+  const float drop = adjust ? dropAt25(before - min, tempC, slope) : before - min;
   const float refBelow = std::max(200.0f, crankRefBelowMs());
   float score = 100;
-  score -= std::min(40.0f, std::max(0.0f, (before - min - refDrop) / refDrop * 100));  // 10% deeper: -10
+  score -= std::min(40.0f, std::max(0.0f, (drop - refDrop) / refDrop * 100));  // 10% deeper: -10
   score -= std::min(20.0f, std::max(0.0f, (belowMs - refBelow) / refBelow * 10));     // twice as long: -10
   if (!std::isnan(after) && after < batteryProfile().chargingV) {                     // not charging yet
     score -= std::min(20.0f, std::max(0.0f, (before - after - 0.1f) * 50));            // 0.3 V short: -10
@@ -1344,15 +1528,28 @@ const char *crankGrade(int score) {
 }
 
 // Adds a captured start; ym = year * 12 + month (0-11).
-int crankAdd(uint16_t ym, float before, float min, uint32_t belowMs, float after) {
+int crankAdd(uint16_t ym, float before, float min, uint32_t belowMs, float after, float tempC) {
   if (std::isnan(before) || std::isnan(min) || before <= min) {
     return -1;
   }
-  const int score = crankScore(before, min, belowMs, after);
+  const int score = crankScore(before, min, belowMs, after, tempC);
+  const bool hasTemp = !std::isnan(tempC);
+  const int8_t temp = hasTemp ? static_cast<int8_t>(lroundf(clampf(tempC, -40, 85))) : NO_TEMP;
   if (crank.refCount < CRANK_REF_STARTS) {
     crank.refDrop[crank.refCount] = before - min;
     crank.refBelowMs[crank.refCount] = static_cast<uint16_t>(std::min<uint32_t>(belowMs, 65535));
+    crank.refTemp[crank.refCount] = temp;
     ++crank.refCount;
+  }
+  if (hasTemp && crank.tempN < 65535) {
+    const double d = before - min;
+    ++crank.tempN;
+    crank.sumT += tempC;
+    crank.sumD += d;
+    crank.sumTT += static_cast<double>(tempC) * tempC;
+    crank.sumTD += tempC * d;
+    crank.tempMin = std::min(crank.tempMin, temp);
+    crank.tempMax = std::max(crank.tempMax, temp);
   }
   if (score >= 0) {
     crank.recent[crank.recentNext] = static_cast<int8_t>(score);
@@ -1365,9 +1562,13 @@ int crankAdd(uint16_t ym, float before, float min, uint32_t belowMs, float after
       return score;  // older than the newest month: only the reference and verdict use it
     }
     memmove(&crank.months[0], &crank.months[1], sizeof(CrankMonth) * (CRANK_MONTHS - 1));
-    *month = CrankMonth{ym, 0, 0, 0, 0, min};
+    *month = CrankMonth{ym, 0, 0, 0, 0, min, 0, 0};
   }
   ++month->starts;
+  if (hasTemp) {
+    ++month->temps;
+    month->sumTemp += tempC;
+  }
   month->sumDrop += before - min;
   month->minV = std::min(month->minV, min);
   if (score >= 0) {
@@ -1388,6 +1589,45 @@ bool saveCrank() {
 void resetCrank() {
   crank = CrankStats{};
   crank.magic = CRANK_MAGIC;
+  crank.tempMin = 127;
+  crank.tempMax = -127;
+}
+
+// starts.csv from before 1.10 has no temperature column: add an empty one.
+void migrateStarts() {
+  FILE *in = fopen(STARTS_VFS_PATH, "r");
+  char line[128];
+  if (in == nullptr) {
+    return;
+  }
+  if (fgets(line, sizeof(line), in) == nullptr || strcmp(line, STARTS_HEADER_V1) != 0) {
+    fclose(in);
+    return;
+  }
+  constexpr char TEMP_PATH[] = "/littlefs/starts.tmp";
+  FILE *out = fopen(TEMP_PATH, "w");
+  bool ok = out != nullptr && fputs(STARTS_HEADER, out) >= 0;
+  while (ok && fgets(line, sizeof(line), in) != nullptr) {
+    const size_t length = strlen(line);
+    if (length > 1 && line[length - 1] == '\n') {  // a torn last row is dropped
+      line[length - 1] = '\0';
+      ok = fprintf(out, "%s,\n", line) > 0;
+    }
+  }
+  ok = ok && ferror(in) == 0;
+  fclose(in);
+  if (out != nullptr && fclose(out) != 0) {
+    ok = false;
+  }
+  if (ok && rename(TEMP_PATH, STARTS_VFS_PATH) != 0) {  // littlefs replaces the target; just in case
+    ok = unlink(STARTS_VFS_PATH) == 0 && rename(TEMP_PATH, STARTS_VFS_PATH) == 0;
+  }
+  if (ok) {
+    Serial.println("starts.csv: temperature column added.");
+  } else {
+    unlink(TEMP_PATH);
+    Serial.println("ERROR: Cannot add the temperature column to starts.csv.");
+  }
 }
 
 // Rebuilds the stats from the captured rows of starts.csv since the battery was fitted, and saves them.
@@ -1403,13 +1643,13 @@ void rebuildCrank() {
   while (fgets(line, sizeof(line), file) != nullptr) {
     int year = 0, month = 0, day = 0;
     char type[12] = "";
-    float before = NAN, min = NAN, after = NAN;
+    float before = NAN, min = NAN, after = NAN, temp = NAN;
     unsigned long belowMs = 0;
-    // 2026-12-11T01:57:00+02:00,captured,12.26,9.13,4670,14.81
-    if (sscanf(line, "%4d-%2d-%2d%*[^,],%11[^,],%f,%f,%lu,%f", &year, &month, &day, type, &before, &min,
-               &belowMs, &after) == 8 && strcmp(type, "captured") == 0 && month >= 1 && month <= 12 &&
+    // 2026-12-11T01:57:00+02:00,captured,12.26,9.13,4670,14.81,-6.5 (temperature may be empty)
+    if (sscanf(line, "%4d-%2d-%2d%*[^,],%11[^,],%f,%f,%lu,%f,%f", &year, &month, &day, type, &before, &min,
+               &belowMs, &after, &temp) >= 8 && strcmp(type, "captured") == 0 && month >= 1 && month <= 12 &&
         static_cast<uint32_t>(year * 10000 + month * 100 + day) >= batteryFitted) {
-      crankAdd(static_cast<uint16_t>(year * 12 + month - 1), before, min, belowMs, after);
+      crankAdd(static_cast<uint16_t>(year * 12 + month - 1), before, min, belowMs, after, temp);
       ++added;
     }
   }
@@ -1442,6 +1682,15 @@ void appendCrankJson(String &body) {
   body += jsonNumber(crankRefDrop(), 2);
   body += ",\"ref_below_ms\":";
   body += jsonNumber(crankRefBelowMs(), 0);
+  const float slope = crankTempSlope();
+  body += ",\"temp_slope_v_c\":";
+  body += jsonNumber(slope, 4);
+  body += ",\"ref_drop_25_v\":";
+  body += jsonNumber(std::isnan(slope) ? NAN : crankRefDrop25(), 2);
+  body += ",\"temp_starts\":";
+  body += String(crank.tempN);
+  body += ",\"temp_span_c\":";
+  body += crank.tempN ? String(crank.tempMax - crank.tempMin) : String("null");
   body += ",\"charging_v\":";
   body += String(batteryProfile().chargingV, 1);
   body += ",\"weak_v\":";
@@ -1456,9 +1705,12 @@ void appendCrankJson(String &body) {
     if (m.ym == 0 || m.starts == 0) {
       continue;
     }
-    char row[128];
-    snprintf(row, sizeof(row), "%s{\"month\":\"%04u-%02u\",\"starts\":%u,\"avg_drop_v\":%.2f,\"min_v\":%.2f,\"avg_score\":",
-             first ? "" : ",", m.ym / 12, m.ym % 12 + 1, m.starts, m.sumDrop / m.starts, m.minV);
+    char row[160];
+    const float avgTemp = m.temps ? m.sumTemp / m.temps : NAN;
+    snprintf(row, sizeof(row), "%s{\"month\":\"%04u-%02u\",\"starts\":%u,\"avg_drop_v\":%.2f,\"min_v\":%.2f,\"avg_temp_c\":%s,\"avg_drop_25_v\":%s,\"avg_score\":",
+             first ? "" : ",", m.ym / 12, m.ym % 12 + 1, m.starts, m.sumDrop / m.starts, m.minV,
+             jsonNumber(avgTemp, 1).c_str(),
+             jsonNumber(std::isnan(slope) || std::isnan(avgTemp) ? NAN : dropAt25(m.sumDrop / m.starts, avgTemp, slope), 2).c_str());
     body += row;
     body += m.scored ? String(lroundf(m.sumScore / m.scored)) : String("null");
     body += '}';
@@ -1482,9 +1734,13 @@ void logStart(time_t when, const char *type, float before, float min, uint32_t b
     snprintf(minText, sizeof(minText), "%.2f", min);
     snprintf(belowText, sizeof(belowText), "%lu", static_cast<unsigned long>(belowMs));
   }
-  char row[112];
-  snprintf(row, sizeof(row), "%s,%s,%s,%s,%s,%.2f\n", timestamp, type, beforeText, minText,
-           belowText, after);
+  char tempText[12] = "";
+  if (!std::isnan(batteryTempC)) {
+    snprintf(tempText, sizeof(tempText), "%.1f", batteryTempC);
+  }
+  char row[128];
+  snprintf(row, sizeof(row), "%s,%s,%s,%s,%s,%.2f,%s\n", timestamp, type, beforeText, minText,
+           belowText, after, tempText);
   if (appendCsvRow(STARTS_VFS_PATH, STARTS_HEADER, row)) {
     Serial.print("Start logged: ");
     Serial.print(row);
@@ -1495,7 +1751,7 @@ void logStart(time_t when, const char *type, float before, float min, uint32_t b
   struct tm local{};
   if (!std::isnan(min) && localtime_r(&when, &local) != nullptr) {
     const int score = crankAdd(static_cast<uint16_t>((local.tm_year + 1900) * 12 + local.tm_mon), before, min,
-                               belowMs, after);
+                               belowMs, after, batteryTempC);
     if (!saveCrank()) {
       Serial.println("ERROR: Cannot save crank health.");
     }
@@ -1662,14 +1918,15 @@ Soh stateOfHealth() {
   uint16_t ym[HIST_MONTHS];
   float value[HIST_MONTHS];
   uint8_t n = 0;
+  const float slope = crankTempSlope();  // with it, dips are compared at 25 °C
   for (const CrankMonth &m : crank.months) {  // dips: 40% deeper than the reference is the end
     if (m.ym && m.starts >= 3) {
       ym[n] = m.ym;
-      value[n++] = m.sumDrop / m.starts;
+      value[n++] = dropAt25(m.sumDrop / m.starts, m.temps ? m.sumTemp / m.temps : NAN, slope);
     }
   }
   if (crank.refCount >= CRANK_MIN_REF) {
-    h.crank.baseline = crankRefDrop();
+    h.crank.baseline = std::isnan(slope) ? crankRefDrop() : crankRefDrop25();
     h.crank.end = h.crank.baseline * 1.4f;
     forecast(h.crank, ym, value, n, 1);
   }
@@ -1818,7 +2075,7 @@ void updateHealth(float voltage) {
       restPending = false;
       if (HistMonth *m = histMonth(now)) {
         ++m->rests;
-        m->sumRestV += voltage;
+        m->sumRestV += restAt25(voltage);
         saveHistory();
       }
     }
@@ -1829,7 +2086,7 @@ void updateHealth(float voltage) {
     if (t < 0 || t > 24 * 60) {
       resetDrain();  // clock jumped or the car stood for months
     } else {
-      const double v = voltage - 12.0;
+      const double v = restAt25(voltage) - 12.0;  // a night's cooling would look like drain
       health.sumT += t;
       health.sumV += v;
       health.sumTT += t * t;
@@ -1888,7 +2145,13 @@ void appendBatteryJson(String &body) {
     }
   }
   const BatteryProfile &profile = batteryProfile();
-  body += "\"battery\":{\"type\":\"";
+  body += "\"battery\":{\"temp_sensor\":";
+  body += bmeAddress ? "true" : "false";
+  body += ",\"temp_c\":";
+  body += jsonNumber(batteryTempC, 1);
+  body += ",\"air_temp_c\":";
+  body += jsonNumber(airTempC, 1);
+  body += ",\"type\":\"";
   body += profile.key;
   body += "\",\"type_label\":\"";
   body += profile.label;
@@ -2091,6 +2354,8 @@ void publishDiscovery() {
       {"binary_sensor", "alert_parked_drain", "Parked drain alert", nullptr, "problem", nullptr, nullptr, false},
       {"binary_sensor", "alert_charging", "Charging fault alert", nullptr, "problem", nullptr, nullptr, false},
       {"binary_sensor", "alert_replace", "Replacement due alert", nullptr, "problem", nullptr, nullptr, false},
+      {"sensor", "temperature", "Battery temperature (estimate)", "\u00b0C", "temperature", "measurement", nullptr, false},
+      {"sensor", "air_temperature", "Air temperature", "\u00b0C", "temperature", "measurement", nullptr, false},
       {"sensor", "soh", "State of health", "%", nullptr, "measurement", "mdi:battery-heart-variant", false},
       {"sensor", "replace_forecast", "Replacement forecast", nullptr, nullptr, nullptr, "mdi:calendar-alert", false},
       {"sensor", "alerts", "Alerts", nullptr, nullptr, nullptr, "mdi:alert-outline", false},
@@ -2122,6 +2387,9 @@ void publishDiscovery() {
   char topic[128];
   char payload[768];
   for (const Entity &e : entities) {
+    if (bmeAddress == 0 && strstr(e.key, "temperature")) {
+      continue;  // no sensor on this board
+    }
     snprintf(topic, sizeof(topic), "%s/%s/%s/%s/config", DISCOVERY_PREFIX, e.component, deviceId, e.key);
     int n = snprintf(payload, sizeof(payload),
                      "{\"name\":\"%s\",\"unique_id\":\"%s_%s\",\"default_entity_id\":\"%s.%s_battery_%s\"",
@@ -2167,6 +2435,8 @@ void publishState() {
   appendJsonField(body, "state", String('"') + state + '"');
   appendJsonField(body, "soc", strcmp(state, "rested") == 0 ? String(stateOfCharge(lastVoltage), 0) : String("null"));
   appendJsonField(body, "charge_peak", jsonNumber(health.chargeVoltage, 2));
+  appendJsonField(body, "temperature", jsonNumber(batteryTempC, 1));
+  appendJsonField(body, "air_temperature", jsonNumber(airTempC, 1));
   appendJsonField(body, "drain", std::isnan(drain) ? String("null") : String(drain * 1000.0f, 0));
   appendJsonField(body, "drain_ma", jsonNumber(drainMilliamps(drain), 0));
   appendJsonField(body, "today_min", jsonNumber(health.dayMin, 3));
@@ -2395,8 +2665,9 @@ const char *parkVerdict(const ParkAnalysis &a) {
 // Charging verdict from the highest reading of the current or last drive; nullptr if none yet.
 const char *chargeVerdict() {
   const float peak = health.chargeVoltage;
-  return std::isnan(peak) ? nullptr : peak < batteryProfile().chargeLow ? "low" :
-         peak > batteryProfile().chargeHigh ? "high" : "ok";
+  float low, high;
+  chargeLimits(low, high);
+  return std::isnan(peak) ? nullptr : peak < low ? "low" : peak > high ? "high" : "ok";
 }
 
 // Drain at least twice that of the previous parked period, and clearly above it.
@@ -2439,6 +2710,10 @@ Alerts currentAlerts() {
     a.charging = true;
     snprintf(a.charging_text, sizeof(a.charging_text), "Charging %s: drive peak %.2f V",
              strcmp(verdict, "low") == 0 ? "low" : "too high", health.chargeVoltage);
+  } else if (batteryProfile().flat && health.charging && batteryTempC < 0) {  // false for NAN
+    a.charging = true;
+    snprintf(a.charging_text, sizeof(a.charging_text), "Charging lithium below 0 \u00b0C (about %.0f \u00b0C)",
+             batteryTempC);
   }
   const Soh soh = stateOfHealth();
   if (strcmp(soh.verdict, "soon") == 0) {
@@ -2996,6 +3271,7 @@ void serviceMonitoring() {
     Serial.println("Logging stopped; staying awake for recovery.");
     return;
   }
+  readTemperature();
   const bool wasMissing = voltageChecked && !voltagePresent;
   lastVoltage = voltage;
   lastVoltageMs = now;
@@ -3501,10 +3777,12 @@ void handleWebHealth() {
   body += jsonNumber(peakV, 2);
   body += ",\"verdict\":";
   body += verdict ? String("\"") + verdict + "\"" : String("null");
+  float lowV, highV;
+  chargeLimits(lowV, highV);
   body += ",\"low_v\":";
-  body += String(batteryProfile().chargeLow, 1);
+  body += String(lowV, 2);
   body += ",\"high_v\":";
-  body += String(batteryProfile().chargeHigh, 1);
+  body += String(highV, 2);
   body += ",\"since_s\":";
   body += health.lastChargeEpoch && clockReady() ? String(static_cast<long>(now - health.lastChargeEpoch))
                                                  : String("null");
@@ -4155,6 +4433,8 @@ void setup() {
     Serial.println("For first use only, send FORMAT ERASE or format it in Settings.");
   } else if (!prepareCsv()) {
     loggingFailed = true;
+  } else {
+    migrateStarts();
   }
   loadCrank();
   loadHistory();
