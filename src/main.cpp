@@ -9,7 +9,7 @@
 #include <Update.h>
 #include <Wire.h>
 #include <PubSubClient.h>
-#include "web_ui.h"
+#include "web_ui_gz.h"  // include/web_ui.h, gzipped at build time by tools/build_web_ui.py
 #include "github_roots.h"
 // Optional: first-boot defaults for the network settings, which then live in NVS and are
 // changed in Settings. Release builds have none, so their binaries carry no passwords.
@@ -4309,7 +4309,8 @@ void startWifi() {
   }
   webServer.on("/", HTTP_GET, []() {
     webServer.sendHeader("Cache-Control", "no-store");
-    webServer.send_P(200, "text/html; charset=utf-8", WEB_PAGE);
+    webServer.sendHeader("Content-Encoding", "gzip");
+    webServer.send_P(200, "text/html; charset=utf-8", reinterpret_cast<const char *>(WEB_PAGE_GZ), WEB_PAGE_GZ_LEN);
   });
   webServer.on("/api/status", HTTP_GET, handleWebStatus);
   webServer.on("/api/health", HTTP_GET, handleWebHealth);
