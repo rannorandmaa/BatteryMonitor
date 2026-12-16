@@ -23,10 +23,10 @@ ESP32-C3 firmware that watches a 12 V car battery and shows the results on a pho
   - crank dips are compared at 25 °C once the board has learned this battery's own dip-against-temperature slope (after 10 captured starts spanning at least 10 °C), in the scores, the monthly trend and the state of health;
   - a lithium battery charging below 0 °C raises the charging alert, as that damages LiFePO4 cells.
 
-  Each start's battery temperature is logged in `starts.csv`. Home Assistant gets **Battery temperature (estimate)** and **Air temperature** sensors. Without a sensor everything works as before, uncorrected.
+  Each start's battery temperature is logged in `starts.csv`. Home Assistant gets **Battery temperature (estimate)** and **Air temperature** sensors. Without a sensor everything works as before, uncorrected. To calibrate the sensor, put a reference thermometer next to it for 15 minutes and enter its reading in **Settings → Temperature calibration**: the difference (up to ±15 °C) is saved and added to every reading.
 - **Daily summaries.** One row per day in `daily.csv`: min, max, average, lowest rested voltage, number of readings and number of starts.
 - **Live view.** Min, max and average for every 5 ms, drawn as a chart over 5 s to 10 min. Use it to see cranking dips and load spikes. The board stays awake while the Live tab is open.
-- **Settings in the browser.** Battery type and capacity, sleep and awake times, the reading interval, the low-voltage warning, the crank threshold, calibration against a multimeter, clock setting, clearing the logs and formatting the flash.
+- **Settings in the browser.** Battery type and capacity, sleep and awake times, the reading interval, the low-voltage warning, the crank threshold, calibration against a multimeter and a thermometer, clock setting, clearing the logs and formatting the flash.
 
 | Health | Live |
 | --- | --- |
@@ -125,6 +125,7 @@ The dashboard downloads each file. The voltage download joins the rotated file a
 | `GET` / `POST /api/settings` | Read or change the monitoring settings |
 | `POST /api/clock` | Set the clock |
 | `POST /api/calibrate` | `actual=<volts>` or `reset=1` |
+| `POST /api/calibrate-temp` | `actual=<°C from a reference thermometer>` or `reset=1` |
 | `POST /api/crank/reset` | Record a new battery fitted today |
 | `POST /api/logs/clear` | Delete all logs (`confirm=ERASE`) |
 | `POST /api/format` | Format the flash (`confirm=FORMAT`) |

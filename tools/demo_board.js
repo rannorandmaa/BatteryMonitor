@@ -100,7 +100,7 @@
 
   // ---- sample data per endpoint ----
   const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true, weak_crank_v: 8.8, battery_fitted: '2023-05-10',
-                    battery_type: 'agm', capacity_ah: 105};
+                    battery_type: 'agm', capacity_ah: 105, temp_offset_c: 0, temp_sensor: true};
   const profiles = {
     agm: {label: 'AGM', low: 13.6, high: 15.5, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
     efb: {label: 'EFB', low: 13.6, high: 15.3, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
@@ -130,7 +130,8 @@
             state: 'rested', soc: charge,
             ah_to_full: settings.capacity_ah ? Math.round((100 - charge) / 100 * settings.capacity_ah) : null,
             rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v,
-            temp_sensor: true, temp_c: Number((monthTemp(Date.now()) + 0.6).toFixed(1)), air_temp_c: Number((monthTemp(Date.now()) - 0.4).toFixed(1))};
+            temp_sensor: true, temp_c: Number((monthTemp(Date.now()) + 0.6 + settings.temp_offset_c).toFixed(1)),
+            air_temp_c: Number((monthTemp(Date.now()) - 0.4 + settings.temp_offset_c).toFixed(1))};
   }
   const elapsed = () => Math.floor((Date.now() - pageStart) / 1000);
 
@@ -434,6 +435,16 @@
           const factor = settings.calibration * actual / restingVoltage(Date.now());
           if (factor < 0.8 || factor > 1.2) return text('That would change readings by more than 20%. Check the multimeter and wiring.', 400);
           settings.calibration = Number(factor.toFixed(4));
+        }
+        return json(settings);
+      case '/api/calibrate-temp':
+        if (form.has('reset')) settings.temp_offset_c = 0;
+        else {
+          const actual = Number(form.get('actual'));
+          if (!(actual >= -40 && actual <= 60)) return text('Enter the thermometer reading in °C (-40 to 60).', 400);
+          const offset = actual - (monthTemp(Date.now()) - 0.4);
+          if (Math.abs(offset) > 15) return text('That would correct the sensor by more than 15 °C. Check the thermometer and where the sensor sits.', 400);
+          settings.temp_offset_c = Number(offset.toFixed(1));
         }
         return json(settings);
       case '/api/clock': return text('Clock set and saved (Europe/Tallinn display).');

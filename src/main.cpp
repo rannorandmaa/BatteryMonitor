@@ -138,6 +138,8 @@ uint8_t batteryType = 0;     // index into BATTERY_PROFILES; AGM by default
 uint16_t batteryAh = 0;      // 0 = not set
 uint16_t weakCrankMv = 8800; // weak-crank alert level, NVS key "weakmv"
 uint32_t batteryFitted = 0;  // date fitted as YYYYMMDD, 0 = unknown; NVS key "bfit"
+int16_t tempOffsetDeci = 0;  // temperature sensor correction, 0.1 °C; NVS key "toff"
+constexpr int16_t TEMP_OFFSET_MAX_DECI = 150;  // ±15 °C
 
 // Days since 1970-01-01 for a calendar date (Howard Hinnant's algorithm).
 int32_t daysFromCivil(int y, unsigned m, unsigned d) {
@@ -753,6 +755,22 @@ void loadBattery() {
   } else {
     weakCrankMv = batteryProfile().weakMv;
   }
+  int16_t offset = 0;
+  if (storeReady && nvs_get_i16(store, "toff", &offset) == ESP_OK && abs(offset) <= TEMP_OFFSET_MAX_DECI) {
+    tempOffsetDeci = offset;
+  }
+}
+
+bool saveTempOffset(int16_t deci) {
+  esp_err_t result = nvs_set_i16(store, "toff", deci);
+  if (result == ESP_OK) {
+    result = nvs_commit(store);
+  }
+  if (result != ESP_OK) {
+    return false;
+  }
+  tempOffsetDeci = deci;
+  return true;
 }
 
 bool saveFitted(uint32_t date) {
@@ -1294,6 +1312,7 @@ void readTemperature() {
     return;
   }
   tempFailures = 0;
+  celsius += tempOffsetDeci / 10.0f;  // calibration
   airTempC = celsius;
   const int64_t now = time(nullptr);
   const int64_t dt = now - batteryTempEpoch;
@@ -3999,6 +4018,10 @@ void appendSettingsJson(String &body) {
   body += String(config.crankMv / 1000.0f, 2);
   body += ",\"calibration\":";
   body += String(config.calibrationPpm / 1000000.0f, 4);
+  body += ",\"temp_offset_c\":";
+  body += String(tempOffsetDeci / 10.0f, 1);
+  body += ",\"temp_sensor\":";
+  body += bmeAddress ? "true" : "false";
   body += ",\"deep_sleep_enabled\":";
   body += deepSleepEnabled ? "true" : "false";
   body += ",\"battery_type\":\"";
@@ -4186,6 +4209,37 @@ void handleWebCalibrate() {
   handleWebSettingsGet();
 }
 
+// POST actual=<reference thermometer °C> to correct the temperature sensor, or reset=1 to remove the offset.
+void handleWebCalibrateTemp() {
+  int16_t next = 0;
+  if (!webServer.hasArg("reset")) {
+    float actual = 0, raw = NAN;
+    if (!argNumber("actual", actual) || actual < -40.0f || actual > 60.0f) {
+      sendWebError(400, "Enter the thermometer reading in \u00b0C (-40 to 60).");
+      return;
+    }
+    if (bmeAddress == 0 || !bmeMeasure(raw)) {
+      sendWebError(500, "No temperature sensor found to calibrate.");
+      return;
+    }
+    const long deci = lroundf((actual - raw) * 10);
+    if (labs(deci) > TEMP_OFFSET_MAX_DECI) {
+      sendWebError(400, "That would correct the sensor by more than 15 \u00b0C. Check the thermometer and where the sensor sits.");
+      return;
+    }
+    next = static_cast<int16_t>(deci);
+  }
+  const float change = (next - tempOffsetDeci) / 10.0f;
+  if (!saveTempOffset(next)) {
+    sendWebError(500, "Cannot save the temperature calibration.");
+    return;
+  }
+  airTempC += change;  // NAN stays NAN
+  batteryTempC += change;
+  Serial.printf("Temperature offset now %+.1f \u00b0C.\n", tempOffsetDeci / 10.0f);
+  handleWebSettingsGet();
+}
+
 void handleWebFormat() {
   if (webServer.arg("confirm") != "FORMAT") {
     sendWebError(400, "Missing confirmation.");
@@ -4330,6 +4384,7 @@ void startWifi() {
   webServer.on("/api/settings", HTTP_GET, handleWebSettingsGet);
   webServer.on("/api/settings", HTTP_POST, handleWebSettingsPost);
   webServer.on("/api/calibrate", HTTP_POST, handleWebCalibrate);
+  webServer.on("/api/calibrate-temp", HTTP_POST, handleWebCalibrateTemp);
   webServer.on("/api/crank/reset", HTTP_POST, []() {  // a new battery was fitted today
     const uint32_t today = todayDate();
     if (today == 0) {

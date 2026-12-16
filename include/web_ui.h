@@ -429,6 +429,17 @@ footer.container { padding-block: 0; }
 <div class="card__actions"><button id="cal-reset" class="btn" type="button">Reset to 1.0000</button></div>
 <p id="cal-message" class="message" role="status"></p>
 </section>
+<section class="card" aria-labelledby="tcal-title">
+<h3 id="tcal-title">Temperature calibration</h3>
+<dl class="card__figure"><dt>Sensor correction</dt><dd id="tcal-offset">--</dd></dl>
+<p id="tcal-note">Put a reference thermometer next to the BME680 for 15 minutes, out of the sun and away from the board, then enter its reading. The board corrects every later reading by the difference.</p>
+<form id="tcal-form" class="form form--inline" novalidate>
+<label for="tcal-actual">Thermometer reading<span class="field"><input id="tcal-actual" name="actual" type="number" min="-40" max="60" step="0.1" inputmode="decimal" required><span>°C</span></span></label>
+<button id="tcal-submit" class="btn" type="submit">Calibrate</button>
+</form>
+<div class="card__actions"><button id="tcal-reset" class="btn" type="button">Reset to 0.0 °C</button></div>
+<p id="tcal-message" class="message" role="status"></p>
+</section>
 </div>
 </section>
 <section id="view-health" class="view" aria-labelledby="health-title" hidden>
@@ -1902,10 +1913,17 @@ async function loadSettings() {
     bform.battery_fitted.value = cfg.battery_fitted || '';
     bform.battery_fitted.max = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
     byId('cal-factor').textContent = cfg.calibration.toFixed(4);
+    showTempOffset(cfg);
   } catch (error) {
     byId('settings-message').className = 'message error';
     byId('settings-message').textContent = `Unable to load settings: ${error.message}`;
   }
+}
+function showTempOffset(cfg) {
+  if (cfg.temp_offset_c === undefined) return;
+  byId('tcal-offset').textContent = `${cfg.temp_offset_c > 0 ? '+' : ''}${cfg.temp_offset_c.toFixed(1)} °C`;
+  byId('tcal-submit').disabled = !cfg.temp_sensor;
+  if (!cfg.temp_sensor) byId('tcal-note').textContent = 'No BME680 sensor found (SDA GPIO 6, SCL GPIO 7). Connect one to calibrate it.';
 }
 async function postForm(button, message, path, fields, success) {
   button.disabled = true;
@@ -1919,6 +1937,7 @@ async function postForm(button, message, path, fields, success) {
       body: new URLSearchParams(fields)
     }));
     byId('cal-factor').textContent = cfg.calibration.toFixed(4);
+    showTempOffset(cfg);
     message.className = 'message success';
     message.textContent = success(cfg);
     await refreshStatus();
@@ -1989,6 +2008,22 @@ byId('cal-form').addEventListener('submit', event => {
 byId('cal-reset').addEventListener('click', () => {
   if (!confirm('Reset the calibration factor to 1.0000?')) return;
   postForm(byId('cal-reset'), byId('cal-message'), '/api/calibrate', {reset: '1'}, () => 'Calibration reset to 1.0000.');
+});
+
+byId('tcal-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const actual = event.target.actual.value;
+  if (!actual) {
+    byId('tcal-message').className = 'message error';
+    byId('tcal-message').textContent = 'Enter the thermometer reading first.';
+    return;
+  }
+  postForm(byId('tcal-submit'), byId('tcal-message'), '/api/calibrate-temp', {actual},
+    cfg => `Calibrated. The sensor now reads ${Number(actual).toFixed(1)} °C (correction ${cfg.temp_offset_c > 0 ? '+' : ''}${cfg.temp_offset_c.toFixed(1)} °C).`);
+});
+byId('tcal-reset').addEventListener('click', () => {
+  if (!confirm('Remove the temperature correction?')) return;
+  postForm(byId('tcal-reset'), byId('tcal-message'), '/api/calibrate-temp', {reset: '1'}, () => 'Temperature correction removed.');
 });
 
 // ---- views ----

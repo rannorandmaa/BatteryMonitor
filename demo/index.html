@@ -427,6 +427,17 @@ footer.container { padding-block: 0; }
 <div class="card__actions"><button id="cal-reset" class="btn" type="button">Reset to 1.0000</button></div>
 <p id="cal-message" class="message" role="status"></p>
 </section>
+<section class="card" aria-labelledby="tcal-title">
+<h3 id="tcal-title">Temperature calibration</h3>
+<dl class="card__figure"><dt>Sensor correction</dt><dd id="tcal-offset">--</dd></dl>
+<p id="tcal-note">Put a reference thermometer next to the BME680 for 15 minutes, out of the sun and away from the board, then enter its reading. The board corrects every later reading by the difference.</p>
+<form id="tcal-form" class="form form--inline" novalidate>
+<label for="tcal-actual">Thermometer reading<span class="field"><input id="tcal-actual" name="actual" type="number" min="-40" max="60" step="0.1" inputmode="decimal" required><span>°C</span></span></label>
+<button id="tcal-submit" class="btn" type="submit">Calibrate</button>
+</form>
+<div class="card__actions"><button id="tcal-reset" class="btn" type="button">Reset to 0.0 °C</button></div>
+<p id="tcal-message" class="message" role="status"></p>
+</section>
 </div>
 </section>
 <section id="view-health" class="view" aria-labelledby="health-title" hidden>
@@ -679,7 +690,7 @@ footer.container { padding-block: 0; }
 
   // ---- sample data per endpoint ----
   const settings = {sleep_s: 600, awake_s: 60, measure_s: 10, low_warn_v: 12.0, crank_v: 11.5, calibration: 1.0, deep_sleep_enabled: true, weak_crank_v: 8.8, battery_fitted: '2023-05-10',
-                    battery_type: 'agm', capacity_ah: 105};
+                    battery_type: 'agm', capacity_ah: 105, temp_offset_c: 0, temp_sensor: true};
   const profiles = {
     agm: {label: 'AGM', low: 13.6, high: 15.5, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.80, 11.95, 12.05, 12.15, 12.25, 12.35, 12.45, 12.55, 12.65, 12.75, 12.85]},
     efb: {label: 'EFB', low: 13.6, high: 15.3, warn: 12.0, crank: 11.5, weak: 8.8, rest: [11.90, 12.00, 12.10, 12.18, 12.26, 12.34, 12.42, 12.50, 12.58, 12.65, 12.72]},
@@ -709,7 +720,8 @@ footer.container { padding-block: 0; }
             state: 'rested', soc: charge,
             ah_to_full: settings.capacity_ah ? Math.round((100 - charge) / 100 * settings.capacity_ah) : null,
             rest_remaining_s: null, low_warning: false, low_warn_v: settings.low_warn_v,
-            temp_sensor: true, temp_c: Number((monthTemp(Date.now()) + 0.6).toFixed(1)), air_temp_c: Number((monthTemp(Date.now()) - 0.4).toFixed(1))};
+            temp_sensor: true, temp_c: Number((monthTemp(Date.now()) + 0.6 + settings.temp_offset_c).toFixed(1)),
+            air_temp_c: Number((monthTemp(Date.now()) - 0.4 + settings.temp_offset_c).toFixed(1))};
   }
   const elapsed = () => Math.floor((Date.now() - pageStart) / 1000);
 
@@ -1013,6 +1025,16 @@ footer.container { padding-block: 0; }
           const factor = settings.calibration * actual / restingVoltage(Date.now());
           if (factor < 0.8 || factor > 1.2) return text('That would change readings by more than 20%. Check the multimeter and wiring.', 400);
           settings.calibration = Number(factor.toFixed(4));
+        }
+        return json(settings);
+      case '/api/calibrate-temp':
+        if (form.has('reset')) settings.temp_offset_c = 0;
+        else {
+          const actual = Number(form.get('actual'));
+          if (!(actual >= -40 && actual <= 60)) return text('Enter the thermometer reading in °C (-40 to 60).', 400);
+          const offset = actual - (monthTemp(Date.now()) - 0.4);
+          if (Math.abs(offset) > 15) return text('That would correct the sensor by more than 15 °C. Check the thermometer and where the sensor sits.', 400);
+          settings.temp_offset_c = Number(offset.toFixed(1));
         }
         return json(settings);
       case '/api/clock': return text('Clock set and saved (Europe/Tallinn display).');
@@ -2397,10 +2419,17 @@ async function loadSettings() {
     bform.battery_fitted.value = cfg.battery_fitted || '';
     bform.battery_fitted.max = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
     byId('cal-factor').textContent = cfg.calibration.toFixed(4);
+    showTempOffset(cfg);
   } catch (error) {
     byId('settings-message').className = 'message error';
     byId('settings-message').textContent = `Unable to load settings: ${error.message}`;
   }
+}
+function showTempOffset(cfg) {
+  if (cfg.temp_offset_c === undefined) return;
+  byId('tcal-offset').textContent = `${cfg.temp_offset_c > 0 ? '+' : ''}${cfg.temp_offset_c.toFixed(1)} °C`;
+  byId('tcal-submit').disabled = !cfg.temp_sensor;
+  if (!cfg.temp_sensor) byId('tcal-note').textContent = 'No BME680 sensor found (SDA GPIO 6, SCL GPIO 7). Connect one to calibrate it.';
 }
 async function postForm(button, message, path, fields, success) {
   button.disabled = true;
@@ -2414,6 +2443,7 @@ async function postForm(button, message, path, fields, success) {
       body: new URLSearchParams(fields)
     }));
     byId('cal-factor').textContent = cfg.calibration.toFixed(4);
+    showTempOffset(cfg);
     message.className = 'message success';
     message.textContent = success(cfg);
     await refreshStatus();
@@ -2484,6 +2514,22 @@ byId('cal-form').addEventListener('submit', event => {
 byId('cal-reset').addEventListener('click', () => {
   if (!confirm('Reset the calibration factor to 1.0000?')) return;
   postForm(byId('cal-reset'), byId('cal-message'), '/api/calibrate', {reset: '1'}, () => 'Calibration reset to 1.0000.');
+});
+
+byId('tcal-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const actual = event.target.actual.value;
+  if (!actual) {
+    byId('tcal-message').className = 'message error';
+    byId('tcal-message').textContent = 'Enter the thermometer reading first.';
+    return;
+  }
+  postForm(byId('tcal-submit'), byId('tcal-message'), '/api/calibrate-temp', {actual},
+    cfg => `Calibrated. The sensor now reads ${Number(actual).toFixed(1)} °C (correction ${cfg.temp_offset_c > 0 ? '+' : ''}${cfg.temp_offset_c.toFixed(1)} °C).`);
+});
+byId('tcal-reset').addEventListener('click', () => {
+  if (!confirm('Remove the temperature correction?')) return;
+  postForm(byId('tcal-reset'), byId('tcal-message'), '/api/calibrate-temp', {reset: '1'}, () => 'Temperature correction removed.');
 });
 
 // ---- views ----
