@@ -187,6 +187,9 @@ String formatDate(uint32_t date) {
 uint32_t todayDate();
 const BatteryProfile &batteryProfile() { return BATTERY_PROFILES[batteryType]; }
 constexpr time_t REST_SECONDS = 2 * 3600;      // after charging, voltage settles for ~2 h
+constexpr float CHARGING_HYSTERESIS_V = 0.1f;  // smart charging holds about 13.2 V, right at the limit
+constexpr float REST_LOAD_DROP_V = 0.08f;      // this far below the resting level: a load, not rest...
+constexpr time_t REST_LOAD_MAX_S = 3600;       // ...unless it lasts this long: the new resting level
 constexpr uint32_t CRANK_MARGIN_MV = 300;      // a dip must start this far above the threshold
 constexpr uint32_t CRANK_END_MS = 300;         // dip over after this long above the threshold
 constexpr uint32_t CRANK_AFTER_MS = 6000;      // "after" voltage measured this long after the dip;
@@ -284,6 +287,9 @@ constexpr time_t TRIP_HOLD_MAX_S = 3 * 3600;     // stay awake through drives up
 constexpr time_t CHARGER_S = 4 * 3600;           // charging longer: a battery charger, not a drive
 constexpr uint32_t SHORT_TRIP_MIN = 10;          // drives under this barely recharge the start
 constexpr float PARK_AWAKE_MV_H = 8.0f;          // falling faster 3-8 h after parking: car not asleep
+constexpr float PARK_STEEP_MV_H = 16.0f;         // falling this fast: not asleep, no need to wait
+constexpr int PARK_LEVEL_FIRST_H = 6;            // between the two, a voltage that levels off in these
+constexpr int PARK_LEVEL_LAST_H = 12;            // hours was surface charge fading after a long drive
 constexpr float PARK_SETTLED_MV_H = 3.0f;        // hourly fall below this: voltage has levelled off
 struct TripRecord {
   int64_t start;
@@ -1199,6 +1205,14 @@ String jsonNumber(float value, unsigned decimals) {
   return std::isnan(value) ? String("null") : String(value, decimals);
 }
 
+// Engine running or charger on. Once charging, it takes a clearly lower voltage to end it, so a
+// smart alternator hovering at the limit doesn't look like repeated starts. Not for lithium,
+// which can rest that close to its limit.
+bool isCharging(float voltage) {
+  const BatteryProfile &profile = batteryProfile();
+  return voltage >= profile.chargingV - (health.charging && !profile.flat ? CHARGING_HYSTERESIS_V : 0.0f);
+}
+
 bool isRested(time_t now) {
   return !health.charging &&
          (health.lastChargeEpoch == 0 || now - health.lastChargeEpoch >= REST_SECONDS);
@@ -2035,11 +2049,40 @@ constexpr uint8_t LOW_ALERT_READINGS = 3;
 RTC_DATA_ATTR uint8_t lowReadings = 0;
 RTC_DATA_ATTR bool lowAlertOn = false;
 
+RTC_DATA_ATTR float restLevel = NAN;       // last reading accepted as resting
+RTC_DATA_ATTR int64_t restLoadSince = 0;   // readings have been under load since then; 0 = not
+RTC_DATA_ATTR int64_t restLoadLast = 0;    // latest of those readings
+
+// Whether a reading taken while rested is the battery's resting voltage, and not pulled down by a
+// crank or by the car waking up (an SQ7 drops to about 12.1 V when unlocked).
+// With no level to compare with, after a power loss, it waits as long as it does for a load.
+bool isRestReading(time_t now, float voltage, bool cranking) {
+  if (cranking) {
+    return false;
+  }
+  if (std::isnan(restLevel) || voltage < restLevel - REST_LOAD_DROP_V) {
+    const time_t gap = config.sleepSeconds + config.awakeSeconds + TRIP_END_S;
+    if (restLoadSince == 0 || now < restLoadLast || now - restLoadLast > gap) {
+      restLoadSince = now;  // the first one, or readings are missing in between
+    }
+    restLoadLast = now;
+    if (now - restLoadSince < REST_LOAD_MAX_S) {
+      return false;
+    }
+  }
+  restLevel = voltage;
+  restLoadSince = 0;
+  return true;
+}
+
 // Called with every logged reading.
 void updateHealth(float voltage) {
   const time_t now = time(nullptr);
   rollDay(now);
-  const bool charging = voltage >= batteryProfile().chargingV;
+  const bool charging = isCharging(voltage);
+  // A dip being measured, or measured but not logged yet. In this order: the sampler queues the
+  // event before it clears crankBusy.
+  const bool cranking = crankBusy.load() || (crankQueue != nullptr && uxQueueMessagesWaiting(crankQueue) > 0);
   const float warn = config.lowWarnMv / 1000.0f;
   if (charging || voltage >= warn + 0.1f) {
     lowReadings = 0;
@@ -2052,9 +2095,13 @@ void updateHealth(float voltage) {
     if (!health.charging) {
       // Charging began. If the dip wasn't captured, the start happened while asleep.
       // A dip still being measured will be logged as captured once its "after" reading is in.
-      const bool captured = crankBusy.load() ||
+      // After a pause too short to end a drive, the engine was running or the board was awake to
+      // capture the restart.
+      const int64_t pause = now - health.lastChargeEpoch;
+      const bool sameDrive = pause >= 0 && pause < TRIP_END_S;
+      const bool captured = cranking ||
                             (capturedStartSeen && millis() - lastCapturedStartMs < CAPTURED_START_WINDOW_MS);
-      if (!captured && filesystemReady) {
+      if (!captured && !sameDrive && filesystemReady) {
         logStart(now, "inferred", health.lastRestVoltage, NAN, 0, voltage);
       }
       const float rate = drainRate();
@@ -2067,7 +2114,9 @@ void updateHealth(float voltage) {
         }
       }
       resetDrain();
-      health.chargeVoltage = voltage;
+      if (!sameDrive) {
+        health.chargeVoltage = voltage;
+      }
       if (now - health.lastChargeEpoch > 600) {
         chargeStartEpoch = now;  // a new drive, not smart charging pausing below 13.2 V mid-drive
       }
@@ -2080,7 +2129,7 @@ void updateHealth(float voltage) {
     if (ripple > 0) {
       health.rippleMv = ripple;
     }
-  } else if (!crankBusy.load()) {
+  } else if (!cranking) {
     health.lastRestVoltage = voltage;  // not a reading taken mid-crank
   }
   const bool stateChanged = charging != health.charging;
@@ -2089,7 +2138,7 @@ void updateHealth(float voltage) {
   }
   health.charging = charging;
 
-  if (isRested(now)) {
+  if (isRested(now) && isRestReading(now, voltage, cranking)) {
     if (restPending) {  // first rested reading after a full charge
       restPending = false;
       if (HistMonth *m = histMonth(now)) {
@@ -2138,7 +2187,7 @@ const char *batteryState(time_t now) {
   if (!voltageChecked || !voltagePresent) {
     return "unknown";
   }
-  if (lastVoltage >= batteryProfile().chargingV) {
+  if (isCharging(lastVoltage)) {
     return "charging";
   }
   if (clockReady() && health.lastChargeEpoch != 0 && now - health.lastChargeEpoch < REST_SECONDS) {
@@ -2198,7 +2247,7 @@ void appendBatteryJson(String &body) {
   body += ",\"rest_remaining_s\":";
   body += restRemaining;
   body += ",\"low_warning\":";
-  body += voltageChecked && voltagePresent && lastVoltage < batteryProfile().chargingV &&
+  body += voltageChecked && voltagePresent && !isCharging(lastVoltage) &&
                   lastVoltage * 1000 < config.lowWarnMv
               ? "true" : "false";
   body += ",\"low_warn_v\":";
@@ -2627,10 +2676,11 @@ struct ParkAnalysis {
   float settledH;   // hours after parking when the hourly fall dropped under PARK_SETTLED_MV_H
   float earlyMvH;   // fall rate 3-8 h after parking, mV/h (positive = falling)
   int hours;        // hours with data so far
+  bool levelled;    // two small hourly falls in a row within PARK_LEVEL_FIRST_H to PARK_LEVEL_LAST_H
 };
 
 ParkAnalysis analysePark() {
-  ParkAnalysis a{NAN, NAN, 0};
+  ParkAnalysis a{NAN, NAN, 0, false};
   if (trips.parkStart == 0) {
     return a;
   }
@@ -2648,8 +2698,10 @@ ParkAnalysis analysePark() {
     }
     if ((avg[h] - avg[h + 1]) * 1000 < PARK_SETTLED_MV_H &&
         (avg[h + 1] - avg[h + 2]) * 1000 < PARK_SETTLED_MV_H) {
-      a.settledH = h;
-      break;
+      if (std::isnan(a.settledH)) {
+        a.settledH = h;
+      }
+      a.levelled = a.levelled || (h >= PARK_LEVEL_FIRST_H && h <= PARK_LEVEL_LAST_H);
     }
   }
   // early fall: least squares over the hourly averages from 3 h to 8 h
@@ -2677,8 +2729,22 @@ ParkAnalysis analysePark() {
   return a;
 }
 
+// "ok", "awake" or nullptr (too early to tell). After a long drive the surface charge can fade
+// faster than PARK_AWAKE_MV_H in a sleeping car too, but then the voltage levels off.
 const char *parkVerdict(const ParkAnalysis &a) {
-  return std::isnan(a.earlyMvH) ? nullptr : a.earlyMvH > PARK_AWAKE_MV_H ? "awake" : "ok";
+  if (std::isnan(a.earlyMvH)) {
+    return nullptr;
+  }
+  if (a.earlyMvH <= PARK_AWAKE_MV_H) {
+    return "ok";
+  }
+  if (a.earlyMvH > PARK_STEEP_MV_H) {
+    return a.hours > 9 ? "awake" : nullptr;  // hours 3 to 8 are complete; the first ones fall fastest
+  }
+  if (a.levelled) {
+    return "ok";
+  }
+  return a.hours > PARK_LEVEL_LAST_H + 3 ? "awake" : nullptr;  // the last hour looked at is complete
 }
 
 // Charging verdict from the highest reading of the current or last drive; nullptr if none yet.
@@ -3784,7 +3850,7 @@ void handleWebHealth() {
   body = "{";
   appendBatteryJson(body);
   // charging system: now, or from the last drive
-  const bool chargingNow = voltageChecked && lastVoltage >= batteryProfile().chargingV;
+  const bool chargingNow = voltageChecked && isCharging(lastVoltage);
   const float chargeV = chargingNow ? lastVoltage : health.chargeVoltage;
   const float peakV = health.chargeVoltage;
   const char *verdict = chargeVerdict();

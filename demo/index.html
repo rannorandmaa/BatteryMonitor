@@ -1803,6 +1803,8 @@ function renderHealth() {
     setText('parked-note', `Fell ${p.early_mv_h.toFixed(1)} mV/h 3 to 8 h after parking, above the ${p.awake_mv_h} mV/h a sleeping car shows. Something may have kept the car awake: a light, an accessory or a module that did not go to sleep. Cold nights also lower the voltage, so check the next parked period too.`, 'bad');
   } else if (p.verdict === 'ok') {
     setText('parked-note', `The car went to sleep normally${p.settled_h !== null ? `: the voltage levelled off about ${p.settled_h} h after parking` : ''}. It fell ${Math.max(0, p.early_mv_h).toFixed(1)} mV/h 3 to 8 h after parking.`, 'good');
+  } else if (p.since_s !== null && p.early_mv_h !== null && p.early_mv_h > p.awake_mv_h) {
+    setText('parked-note', `Fell ${p.early_mv_h.toFixed(1)} mV/h 3 to 8 h after parking. That is normal after a long drive if the voltage now levels off; the result is ready about 15 h after parking.`);
   } else if (p.since_s !== null) {
     setText('parked-note', `Parked for ${duration(p.since_s)}. The check needs about 9 h of readings after parking.`);
   } else {
